@@ -132,18 +132,16 @@ controller continuously re-sends the current velocity command at `--rate` Hz
 (default 10 Hz) for as long as an arrow key is held, and sends `move[0,0]` the
 moment the key is released. Motion is immediate (no easing/ramp).
 
-**Diagonal (Up/Down + Left/Right):** the robot's serial protocol defines
+**Diagonal driving is not supported:** the robot's serial protocol defines
 `move[distance,angle]` as either a straight move OR a turn (one of the two must
-be 0; the robot cannot walk a true arc, and `move[30,30]` is ignored). So the
-controller emits a combined diagonal as strictly alternating `move[linear,0]` and
-`move[0,angular]` frames at twice the rate (one every half period, 20 Hz at
-`--rate 10`), producing a forward+turning staircase arc while the keys are held,
-and stops immediately on release. The command line shows
-`diagonal (alternating move[30,0] / move[0,30])  (10 Hz interleaved)`.
+be 0; the robot cannot walk a true arc, and `move[30,30]` is ignored). The
+controller therefore only sends straight forward/backward or turn-in-place
+commands. If a forward/back key is held together with a turn key, the
+forward/back motion takes priority and the turn key is ignored.
 
 Controls:
 - **Up / Down**: drive forward / backward while held (continuous stream, release = stop)
-- **Left / Right**: turn while held; combinations like Up+Left drive and turn
+- **Left / Right**: turn in place while held
 - **Space**: emergency stop (or click the big STOP button)
 - **+ / -**: adjust speed 1-100 (default 35)
 - **T**: invert left/right turn direction if the robot turns the opposite way
@@ -154,14 +152,13 @@ Controls:
 On startup the controller sends `switch_lidar[on]` and reads the robot's
 `laser[<meters>]` front-distance frames (about 1.5 Hz). The front distance is
 shown in the telemetry panel and in a banner at the top of the window. If it
-drops below `--obstacle-distance` (default 0.8 m), **straight-ahead** forward
-motion is blocked immediately, `move[0,0]` is streamed continuously while the
-forward key stays held (so the robot stops even if you keep pressing), and the top
-banner turns red with **OBSTACLE AHEAD - FORWARD BLOCKED**. Reversing, turning in
-place, and **diagonal forward+turn (e.g. ↑+← / ↑+→)** remain available so you can
-steer away from the obstacle. The controller resumes straight forward motion once
-the path is clear again. Lidar reporting is switched off (`switch_lidar[off]`) on
-exit.
+drops below `--obstacle-distance` (default 0.8 m), forward motion is blocked
+immediately, `move[0,0]` is streamed continuously while the forward key stays
+held (so the robot stops even if you keep pressing), and the top banner turns red
+with **OBSTACLE AHEAD - FORWARD BLOCKED**. Reversing and turning in place remain
+available so you can back away from the obstacle. The controller resumes forward
+motion once the path is clear again. Lidar reporting is switched off
+(`switch_lidar[off]`) on exit.
 
 ### Mapping
 - **START MAPPING** sends `model:mapping`; the robot enters mapping mode

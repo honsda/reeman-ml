@@ -26,7 +26,10 @@ away. Lidar is switched off again on exit.
 Mapping: the "Start Mapping" button sends model:mapping (robot enters mapping
 mode, model:2). Drive around with the arrow keys to map the area, then click
 "Save Map" which stops the robot, sends save_map, and returns to navigation mode
-(model:1).
+(model:1). "View Map" fetches the current map image from the robot's HTTP API
+(GET /reeman/current_map + POST /download/export_map) and opens it in a zoomable
+viewer; the PNG is also saved under ./maps/. The viewer opens automatically after
+a map is saved.
 
 The robot streams telemetry continuously on the same COM16 link; this app also
 turns on pose streaming (nav:get_pose[on]) while it is open and restores it off
@@ -36,23 +39,37 @@ Usage:
     python reeman_remote.py
     python reeman_remote.py --speed 40
     python reeman_remote.py --rate 10 --obstacle-distance 0.5
+    python reeman_remote.py --host 10.7.101.254   # robot IP for the map viewer
     python reeman_remote.py --dry-run     # preview UI, do not open serial
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import io
+import json
+import os
 import queue
 import re
 import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
 from typing import Optional
 
 import serial
 
 from robot_monitor import FrameParser, auto_port, build_frame, decode_payload
+
+try:
+    from PIL import Image, ImageTk
+    _HAS_PIL = True
+except Exception:  # Pillow is optional; Tk 8.6 can still display PNGs
+    Image = None  # type: ignore[assignment]
+    ImageTk = None  # type: ignore[assignment]
+    _HAS_PIL = False
 
 # Colour palette
 BG = "#0f172a"
@@ -145,6 +162,7 @@ class RemoteApp:
         rate_hz: float = 10.0,
         obstacle_distance: float = 0.5,
         no_lidar: bool = False,
+        robot_host: Optional[str] = None,
         dry_run: bool = False,
     ):
         self.dry_run = dry_run
@@ -171,6 +189,24 @@ class RemoteApp:
         self.robot_mode: Optional[int] = None
         self._saving_map = False
         self._mapping_pending = False
+
+        # Map viewer / robot web API state
+        self.robot_host = robot_host or "10.7.101.254"
+        self._host_locked = robot_host is not None
+        self.map_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "maps")
+        self._map_fetching = False
+        self._map_win = None
+        self._map_canvas = None
+        self._map_photo = None
+        self._map_pil = None
+        self._map_png: Optional[bytes] = None
+        self._map_name = ""
+        self._map_alias = ""
+        self._map_path = ""
+        self._map_zoom = 2
+        self.map_view_name = None
+        self.map_view_status = None
+        self._map_status_label = None
 
         self.link = RobotLink(port=port, baud=baud, dry_run=dry_run)
         self.port_name = self.link.port
@@ -318,6 +354,14 @@ class RemoteApp:
             state="disabled",
         )
         self.save_btn.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        view_row = tk.Frame(left, bg=PANEL)
+        view_row.pack(fill="x", padx=16, pady=(4, 0))
+        self.view_map_btn = tk.Button(
+            view_row, text="VIEW MAP", command=self.view_map,
+            bg="#0f766e", fg="white", activebackground="#14b8a6", activeforeground="white",
+            relief="flat", font=("Segoe UI", 10, "bold"), height=1, takefocus=0,
+        )
+        self.view_map_btn.pack(fill="x", expand=True)
         self.map_status_var = tk.StringVar(value="mode: --")
         self.map_status_label = tk.Label(
             left, textvariable=self.map_status_var, bg=PANEL, fg=MUTED, anchor="w",
@@ -618,6 +662,243 @@ class RemoteApp:
         self.link.send("save_map")
         self._grab_focus()
 
+    # ------------------------------------------------------------------ #
+    # Map viewer (robot web API over HTTP)
+    # ------------------------------------------------------------------ #
+    def view_map(self) -> None:
+        """Fetch the current map image from the robot and show it in a viewer window."""
+        if self._map_fetching:
+            return
+        self._map_fetching = True
+        self._ensure_map_window()
+        try:
+            self.view_map_btn.config(text="LOADING MAP...", state="disabled")
+        except tk.TclError:
+            pass
+        self._set_map_view_status(
+            f"Loading map from http://{self.robot_host} ...", WARN
+        )
+        threading.Thread(target=self._fetch_map_worker, daemon=True).start()
+
+    def _fetch_map_worker(self) -> None:
+        base = f"http://{self.robot_host}"
+        try:
+            with urllib.request.urlopen(base + "/reeman/current_map", timeout=6) as resp:
+                cm = json.loads(resp.read().decode("utf-8", "replace"))
+            name = str(cm.get("name") or "")
+            alias = str(cm.get("alias") or "")
+            target = name or alias
+            if not target:
+                raise RuntimeError("robot reports no current map")
+            body = json.dumps({"name": target}).encode("utf-8")
+            req = urllib.request.Request(
+                base + "/download/export_map", data=body, method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                data = resp.read()
+            if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise RuntimeError("exported map is not a PNG image")
+            os.makedirs(self.map_dir, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (alias or name))[:80] or "map"
+            path = os.path.join(self.map_dir, f"{safe}.png")
+            with open(path, "wb") as fh:
+                fh.write(data)
+            self.link.queue.put(("map_ok", (name, alias, path, data)))
+        except Exception as exc:
+            self.link.queue.put(("map_err", f"{type(exc).__name__}: {exc}"))
+
+    def _set_map_view_status(self, text: str, fg=MUTED) -> None:
+        if self.map_view_status is not None:
+            self.map_view_status.set(text)
+            if self._map_status_label is not None:
+                try:
+                    self._map_status_label.config(fg=fg)
+                except tk.TclError:
+                    pass
+
+    def _ensure_map_window(self) -> None:
+        if self._map_win is not None:
+            try:
+                if self._map_win.winfo_exists():
+                    self._map_win.deiconify()
+                    self._map_win.lift()
+                    return
+            except tk.TclError:
+                pass
+        win = tk.Toplevel(self.root)
+        self._map_win = win
+        win.title("REEMAN Map Viewer")
+        win.configure(bg=BG)
+        win.geometry("800x820")
+        win.minsize(700, 760)
+
+        header = tk.Frame(win, bg=BG)
+        header.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(header, text="MAP VIEWER", bg=BG, fg=TEXT,
+                 font=("Segoe UI", 14, "bold")).pack(side="left")
+        self.map_view_name = tk.StringVar(value="current map")
+        tk.Label(header, textvariable=self.map_view_name, bg=BG, fg=ACCENT,
+                 font=("Consolas", 10)).pack(side="right")
+
+        controls = tk.Frame(win, bg=BG)
+        controls.pack(fill="x", padx=14, pady=(6, 4))
+        btn_kw = dict(bg=TILE, fg=TEXT, activebackground="#475569", activeforeground=TEXT,
+                      relief="flat", font=("Segoe UI", 10, "bold"), takefocus=0)
+        tk.Button(controls, text="Zoom -", command=lambda: self._map_zoom_step(-1),
+                  width=8, **btn_kw).pack(side="left", padx=(0, 4))
+        tk.Button(controls, text="Zoom +", command=lambda: self._map_zoom_step(1),
+                  width=8, **btn_kw).pack(side="left", padx=(0, 4))
+        tk.Button(controls, text="Fit", command=self._map_zoom_fit,
+                  width=6, **btn_kw).pack(side="left", padx=(0, 4))
+        tk.Button(controls, text="Refresh", command=self.view_map,
+                  bg="#0f766e", fg="white", activebackground="#14b8a6",
+                  activeforeground="white", relief="flat",
+                  font=("Segoe UI", 10, "bold"), width=10, takefocus=0).pack(side="right")
+
+        self._map_canvas = tk.Canvas(
+            win, width=760, height=640, bg="#0b1220",
+            highlightthickness=1, highlightbackground="#334155",
+        )
+        self._map_canvas.pack(padx=14, pady=(4, 6))
+
+        self.map_view_status = tk.StringVar(value="")
+        self._map_status_label = tk.Label(
+            win, textvariable=self.map_view_status, bg=BG, fg=MUTED,
+            justify="left", anchor="w", wraplength=760,
+            font=("Consolas", 9),
+        )
+        self._map_status_label.pack(fill="x", padx=14, pady=(0, 10))
+
+        # Keep arrow/space keys from driving the robot while the viewer has focus.
+        win.bind("<KeyPress>", self._map_key_handler)
+        win.bind("<KeyRelease>", lambda e: "break")
+        win.protocol("WM_DELETE_WINDOW", self._close_map_window)
+
+    def _map_key_handler(self, event) -> str:
+        if event.keysym == "Escape":
+            self._close_map_window()
+        return "break"
+
+    def _close_map_window(self) -> None:
+        win, self._map_win = self._map_win, None
+        self._map_canvas = None
+        self._map_photo = None
+        self._map_status_label = None
+        self.map_view_name = None
+        self.map_view_status = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def _on_map_loaded(self, payload) -> None:
+        self._map_fetching = False
+        try:
+            self.view_map_btn.config(text="VIEW MAP", state="normal")
+        except tk.TclError:
+            pass
+        name, alias, path, data = payload
+        self._map_name, self._map_alias = name, alias
+        self._map_path, self._map_png = path, data
+        self._ensure_map_window()
+        if _HAS_PIL:
+            try:
+                self._map_pil = Image.open(io.BytesIO(data)).convert("RGB")
+            except Exception:
+                self._map_pil = None
+        else:
+            self._map_pil = None
+        if self.map_view_name is not None:
+            label = alias if alias else name
+            if alias and name:
+                label = f"{alias}  ({name[:12]}...)" if len(name) > 12 else f"{alias}  ({name})"
+            self.map_view_name.set(label)
+            try:
+                if self._map_win is not None:
+                    self._map_win.title(f"REEMAN Map Viewer - {label}")
+            except tk.TclError:
+                pass
+        self._map_zoom_fit(redraw=False)
+        self._redraw_map()
+
+    def _on_map_error(self, msg: str) -> None:
+        self._map_fetching = False
+        try:
+            self.view_map_btn.config(text="VIEW MAP", state="normal")
+        except tk.TclError:
+            pass
+        self._set_map_view_status(
+            f"Could not load map from http://{self.robot_host}: {msg}", DANGER
+        )
+        try:
+            self.map_status_var.set(f"View map failed: {msg}")
+            self.map_status_label.config(fg=WARN)
+        except tk.TclError:
+            pass
+
+    def _map_pixel_size(self) -> tuple[int, int]:
+        if self._map_pil is not None:
+            return self._map_pil.size
+        if self._map_png is not None and len(self._map_png) >= 24:
+            w = int.from_bytes(self._map_png[16:20], "big")
+            h = int.from_bytes(self._map_png[20:24], "big")
+            return w, h
+        return 0, 0
+
+    def _map_zoom_fit(self, redraw: bool = True) -> None:
+        w, h = self._map_pixel_size()
+        if w <= 0 or h <= 0 or self._map_canvas is None:
+            return
+        cw = int(self._map_canvas.cget("width"))
+        ch = int(self._map_canvas.cget("height"))
+        fit = max(1, int(min((cw - 16) / w, (ch - 16) / h)))
+        self._map_zoom = max(1, min(8, fit))
+        if redraw:
+            self._redraw_map()
+
+    def _map_zoom_step(self, delta: int) -> None:
+        self._map_zoom = max(1, min(8, self._map_zoom + delta))
+        self._redraw_map()
+
+    def _redraw_map(self) -> None:
+        if self._map_canvas is None or self._map_png is None:
+            return
+        z = self._map_zoom
+        try:
+            if self._map_pil is not None:
+                w, h = self._map_pil.size
+                resized = self._map_pil.resize((max(1, w * z), max(1, h * z)),
+                                               Image.NEAREST)
+                photo = ImageTk.PhotoImage(resized)
+            else:
+                photo = tk.PhotoImage(
+                    data=base64.b64encode(self._map_png).decode("ascii")
+                )
+                if z > 1:
+                    photo = photo.zoom(z)
+        except Exception as exc:
+            self._set_map_view_status(f"Could not display map image: {exc}", DANGER)
+            return
+        self._map_photo = photo
+        cw = int(self._map_canvas.cget("width"))
+        ch = int(self._map_canvas.cget("height"))
+        self._map_canvas.delete("all")
+        self._map_canvas.create_image(cw // 2, ch // 2, anchor="center", image=photo)
+
+        w, h = self._map_pixel_size()
+        note = ""
+        if self.robot_mode == 2:
+            note = ("\nMapping mode is still active: click SAVE MAP to save the latest "
+                    "scan and refresh this view.")
+        self._set_map_view_status(
+            f"map: {self._map_alias or self._map_name}\n"
+            f"size: {w} x {h} px    zoom: {z}x\n"
+            f"saved PNG: {self._map_path}{note}",
+            WARN if note else ACCENT,
+        )
+
     def _update_mode_ui(self, n: int) -> None:
         self.robot_mode = n
         name = _MODES.get(n, "unknown")
@@ -640,6 +921,7 @@ class RemoteApp:
             if saved:
                 self.map_status_var.set("Map saved. Robot is back in navigation mode.")
                 self.map_status_label.config(fg=ACCENT)
+                self.root.after(150, self.view_map)
             else:
                 self.map_status_var.set(
                     "Navigation mode. Click START MAPPING to map the area."
@@ -691,6 +973,12 @@ class RemoteApp:
                 kind, text = self.link.queue.get_nowait()
                 if kind == "error":
                     self.conn_label.config(text=f"DISCONNECTED: {text}", fg=DANGER)
+                    continue
+                if kind == "map_ok":
+                    self._on_map_loaded(text)
+                    continue
+                if kind == "map_err":
+                    self._on_map_error(text)
                     continue
                 self._handle_frame(text)
         except queue.Empty:
@@ -749,6 +1037,11 @@ class RemoteApp:
         mi = _IP_RE.match(text)
         if mi:
             self.info_ip.set(f"{mi.group(1)} @ {mi.group(2)}")
+            ip = mi.group(2).strip()
+            if (not self._host_locked
+                    and re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", ip)
+                    and not ip.startswith("127.")):
+                self.robot_host = ip
             return
         if text.startswith("current_map["):
             return
@@ -836,6 +1129,8 @@ def main() -> int:
                     help="stop forward motion when lidar front distance is below this many meters (default 0.5)")
     ap.add_argument("--no-lidar", action="store_true",
                     help="do not enable the lidar obstacle-stop report")
+    ap.add_argument("--host", default=None,
+                    help="robot IP for the map web API (default: 10.7.101.254 or IP from ip:request)")
     ap.add_argument("--dry-run", action="store_true",
                     help="run UI without opening the serial port (no robot movement)")
     args = ap.parse_args()
@@ -843,7 +1138,8 @@ def main() -> int:
     try:
         app = RemoteApp(port=args.port, baud=args.baud, speed=args.speed,
                         rate_hz=args.rate, obstacle_distance=args.obstacle_distance,
-                        no_lidar=args.no_lidar, dry_run=args.dry_run)
+                        no_lidar=args.no_lidar, robot_host=args.host,
+                        dry_run=args.dry_run)
     except Exception as exc:
         print(f"Could not open serial port: {exc}", file=sys.stderr)
         return 1

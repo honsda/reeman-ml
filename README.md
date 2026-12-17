@@ -123,6 +123,7 @@ python reeman_remote.py --speed 25       # start slower
 python reeman_remote.py --rate 10        # continuous command rate in Hz (default 10)
 python reeman_remote.py --obstacle-distance 0.5   # lidar stop distance in meters (default 0.5)
 python reeman_remote.py --no-lidar       # disable lidar obstacle stop
+python reeman_remote.py --host 10.7.101.254   # robot IP for the map viewer
 python reeman_remote.py --dry-run        # preview UI without serial/robot movement
 ```
 
@@ -156,6 +157,14 @@ again. Lidar reporting is switched off (`switch_lidar[off]`) on exit.
 - **SAVE MAP** stops the robot, sends `save_map`, and the robot returns to
   navigation mode (`model:1`); the status line confirms the map was saved.
   **SAVE MAP** is only enabled while the robot reports mapping mode.
+- **VIEW MAP** downloads the current map image from the robot's web API
+  (`GET http://<host>/reeman/current_map` then
+  `POST http://<host>/download/export_map` with `{"name": "<map id>"}`) and opens
+  it in a zoomable viewer window (Zoom -/+, Fit, Refresh). The exported PNG is
+  also saved to `./maps/<map-id-or-alias>.png`. The viewer opens automatically
+  after **SAVE MAP** finishes, and **Refresh** reloads the latest map while mapping.
+  The robot IP defaults to `10.7.101.254` (or the IP reported by `ip:request`),
+  override with `--host`.
 
 The window shows pose (streamed at 4 Hz via `nav:get_pose[on]`), hostname, mode,
 network, lidar front distance, battery, wheel status, current info, sensors, and

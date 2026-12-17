@@ -7,6 +7,9 @@ __pycache__/
 sdk/
 sdk_text/
 
+# Map images downloaded from the robot
+maps/
+
 # OS / editor
 .DS_Store
 Thumbs.db

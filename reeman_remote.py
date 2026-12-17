@@ -19,10 +19,11 @@ and releasing it sends move[0,0] instantly.
 
 Lidar obstacle stop: the app turns on the lidar distance report
 (switch_lidar[on]) and reads laser[<meters>] frames. While the measured front
-distance is below --obstacle-distance (default 0.8 m), forward motion is blocked,
-the stop command is streamed continuously while the key stays held, and a red
-OBSTACLE AHEAD banner is shown at the top; reversing and turning remain available
-so you can back away. Lidar is switched off again on exit.
+distance is below --obstacle-distance (default 0.8 m), straight-ahead forward
+motion is blocked, the stop command is streamed continuously while the key stays
+held, and a red OBSTACLE AHEAD banner is shown at the top. Reversing, turning in
+place, and diagonal forward+turn (arc) commands remain available so you can steer
+away. Lidar is switched off again on exit.
 
 Mapping: the "Start Mapping" button sends model:mapping (robot enters mapping
 mode, model:2). Drive around with the arrow keys to map the area, then click
@@ -582,7 +583,9 @@ class RemoteApp:
     def _compute_command(self) -> str:
         """Instant velocity command for the currently held keys (with obstacle block)."""
         linear, angular = self._target_velocity()
-        if linear > 0 and self._obstacle_in_front():
+        # Only block straight-ahead forward; with a turn key held the user is
+        # steering (diagonal / arc), so leave the combined command intact.
+        if linear > 0 and angular == 0 and self._obstacle_in_front():
             linear = 0
             if not self.obstacle_blocked:
                 self.obstacle_blocked = True
@@ -694,7 +697,7 @@ class RemoteApp:
             )
             self.lidar_label.config(fg=ACCENT, bg=BG)
             self._set_obstacle_banner(
-                f"OBSTACLE PREVENTION ON  -  front {d:.2f} m  -  forward stops below {self.obstacle_distance:.2f} m",
+                f"OBSTACLE PREVENTION ON  -  front {d:.2f} m  -  straight forward stops below {self.obstacle_distance:.2f} m (turn to steer)",
                 "#86efac", "#052e16",
             )
 
@@ -1322,11 +1325,16 @@ class RemoteApp:
             self._lidar_stale_flag = False
             blocked = self._obstacle_in_front()
             if blocked:
-                # If we are currently driving forward, cut forward motion now.
+                # Cut straight-ahead forward motion now; diagonal (turning while
+                # moving forward) stays available so you can steer away.
                 lin, ang = self._target_velocity()
-                if lin > 0:
+                if lin > 0 and ang == 0:
                     self.obstacle_blocked = True
                     self._apply_motion()
+                elif self.obstacle_blocked and ang != 0:
+                    self.obstacle_blocked = False
+                    if self.pressed:
+                        self._apply_motion()
             else:
                 was_blocked = self.obstacle_blocked
                 self.obstacle_blocked = False

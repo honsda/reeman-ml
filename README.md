@@ -145,12 +145,14 @@ Controls:
 On startup the controller sends `switch_lidar[on]` and reads the robot's
 `laser[<meters>]` front-distance frames (about 1.5 Hz). The front distance is
 shown in the telemetry panel and in a banner at the top of the window. If it
-drops below `--obstacle-distance` (default 0.8 m), forward motion is blocked
-immediately, `move[0,0]` is streamed continuously while the forward key stays
-held (so the robot stops even if you keep pressing), and the top banner turns red
-with **OBSTACLE AHEAD - FORWARD BLOCKED**; reversing and turning still work so
-you can back away. The controller resumes forward motion once the path is clear
-again. Lidar reporting is switched off (`switch_lidar[off]`) on exit.
+drops below `--obstacle-distance` (default 0.8 m), **straight-ahead** forward
+motion is blocked immediately, `move[0,0]` is streamed continuously while the
+forward key stays held (so the robot stops even if you keep pressing), and the top
+banner turns red with **OBSTACLE AHEAD - FORWARD BLOCKED**. Reversing, turning in
+place, and **diagonal forward+turn (e.g. ↑+← / ↑+→)** remain available so you can
+steer away from the obstacle. The controller resumes straight forward motion once
+the path is clear again. Lidar reporting is switched off (`switch_lidar[off]`) on
+exit.
 
 ### Mapping
 - **START MAPPING** sends `model:mapping`; the robot enters mapping mode

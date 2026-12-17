@@ -132,6 +132,15 @@ controller continuously re-sends the current velocity command at `--rate` Hz
 (default 10 Hz) for as long as an arrow key is held, and sends `move[0,0]` the
 moment the key is released. Motion is immediate (no easing/ramp).
 
+**Diagonal (Up/Down + Left/Right):** the robot's serial protocol defines
+`move[distance,angle]` as either a straight move OR a turn (one of the two must
+be 0; the robot cannot walk a true arc, and `move[30,30]` is ignored). So the
+controller emits a combined diagonal as strictly alternating `move[linear,0]` and
+`move[0,angular]` frames at twice the rate (one every half period, 20 Hz at
+`--rate 10`), producing a forward+turning staircase arc while the keys are held,
+and stops immediately on release. The command line shows
+`diagonal (alternating move[30,0] / move[0,30])  (10 Hz interleaved)`.
+
 Controls:
 - **Up / Down**: drive forward / backward while held (continuous stream, release = stop)
 - **Left / Right**: turn while held; combinations like Up+Left drive and turn

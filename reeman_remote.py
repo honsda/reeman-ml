@@ -4,7 +4,7 @@
 Controls:
     Up / Down      drive forward / backward while held (continuous stream)
     Left / Right   turn left / right while held
-    combinations   e.g. Up + Left drives forward while turning
+    combinations   e.g. Up + Left drives forward while turning (diagonal)
     Space          emergency stop (also a big STOP button)
     + / -          adjust drive/turn speed (1-100, default 35)
     T              invert left/right turn direction (if reversed)
@@ -14,6 +14,12 @@ Each move[...] command from the robot is only a single timed motion step, so the
 controller re-sends the current velocity command continuously at --rate Hz (10 Hz
 by default) while any arrow key is held, and sends move[0,0] when stopped.
 
+The serial protocol's move[distance,angle] only accepts straight motion OR
+rotation (one of distance/angle must be 0 - the robot cannot walk a true arc),
+so a combined diagonal (Up/Down + Left/Right) is emitted as strictly alternating
+move[linear,0] and move[0,angular] frames, sent at twice --rate (one frame every
+half period) so the robot advances and turns together in a staircase arc.
+
 Motion is immediate (no ramp): pressing a key jumps straight to the target speed
 and releasing it sends move[0,0] instantly.
 
@@ -22,8 +28,8 @@ Lidar obstacle stop: the app turns on the lidar distance report
 distance is below --obstacle-distance (default 0.8 m), straight-ahead forward
 motion is blocked, the stop command is streamed continuously while the key stays
 held, and a red OBSTACLE AHEAD banner is shown at the top. Reversing, turning in
-place, and diagonal forward+turn (arc) commands remain available so you can steer
-away. Lidar is switched off again on exit.
+place, and diagonal forward+turn (interleaved forward/turn frames) remain
+available so you can steer away. Lidar is switched off again on exit.
 
 Mapping: the "Start Mapping" button sends model:mapping (robot enters mapping
 mode, model:2). Drive around with the arrow keys to map the area, then click
@@ -176,6 +182,7 @@ class RemoteApp:
         self._send_period = 1.0 / self.rate_hz
         self._last_motion_send = 0.0
         self._motion_job = None
+        self._diag_flip = False
         self.invert_turn = False
         self.pressed: set[str] = set()
         self.last_move_cmd: str = "move[0,0]"
@@ -580,8 +587,21 @@ class RemoteApp:
             return False
         return self.lidar_distance < self.obstacle_distance
 
+    def _is_diagonal(self) -> bool:
+        linear, angular = self._target_velocity()
+        return linear != 0 and angular != 0
+
+    def _effective_period(self) -> float:
+        # Diagonal interleaves forward/turn frames at twice the stream rate.
+        return self._send_period / 2.0 if self._is_diagonal() else self._send_period
+
     def _compute_command(self) -> str:
-        """Instant velocity command for the currently held keys (with obstacle block)."""
+        """Instant command for the currently held keys (with obstacle block).
+
+        The robot's serial move[distance,angle] protocol only accepts straight
+        motion OR rotation (one of the two must be 0), so a combined forward+turn
+        is emitted as alternating move[linear,0] and move[0,angular] frames.
+        """
         linear, angular = self._target_velocity()
         # Only block straight-ahead forward; with a turn key held the user is
         # steering (diagonal / arc), so leave the combined command intact.
@@ -592,6 +612,10 @@ class RemoteApp:
                 self._update_lidar_ui(force_stop=True)
         else:
             self.obstacle_blocked = False
+        if linear != 0 and angular != 0:
+            if self._diag_flip:
+                return f"move[0,{angular}]"
+            return f"move[{linear},0]"
         return f"move[{linear},{angular}]"
 
     def _apply_motion(self) -> None:
@@ -601,6 +625,8 @@ class RemoteApp:
             self._send_stop()
         else:
             self.link.send(cmd)
+            if self._is_diagonal():
+                self._diag_flip = not self._diag_flip
             self.last_move_cmd = cmd
             self._last_motion_send = time.time()
             self._refresh_visuals(cmd)
@@ -623,8 +649,10 @@ class RemoteApp:
                     self._send_stop()
             else:
                 now = time.time()
-                if now - self._last_motion_send >= self._send_period:
+                if now - self._last_motion_send >= self._effective_period():
                     self.link.send(cmd)
+                    if self._is_diagonal():
+                        self._diag_flip = not self._diag_flip
                     self.last_move_cmd = cmd
                     self._last_motion_send = now
                     self._refresh_visuals(cmd)
@@ -1254,9 +1282,15 @@ class RemoteApp:
             state, state_fg = "IDLE", MUTED
         self.state_tile.config(text=state, fg=state_fg)
         if moving:
-            self.cmd_label.config(
-                text=f"command: {cmd}  ({self.rate_hz:g} Hz continuous)", fg=ACCENT
-            )
+            tgt_lin, tgt_ang = self._target_velocity()
+            if tgt_lin != 0 and tgt_ang != 0:
+                text = (
+                    f"command: diagonal (alternating move[{tgt_lin},0] / "
+                    f"move[0,{tgt_ang}])  ({self.rate_hz:g} Hz interleaved)"
+                )
+            else:
+                text = f"command: {cmd}  ({self.rate_hz:g} Hz continuous)"
+            self.cmd_label.config(text=text, fg=ACCENT)
         elif self.obstacle_blocked:
             self.cmd_label.config(
                 text=f"command: move[0,0]  (obstacle < {self.obstacle_distance:.2f} m)",

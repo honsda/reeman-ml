@@ -29,7 +29,9 @@ mode, model:2). Drive around with the arrow keys to map the area, then click
 (model:1). "View Map" fetches the current map image from the robot's HTTP API
 (GET /reeman/current_map + POST /download/export_map) and opens it in a zoomable
 viewer; the PNG is also saved under ./maps/. The viewer opens automatically after
-a map is saved.
+a map is saved. "Live Lidar" opens a real-time robot-centred lidar plot that polls
+/reeman/laser and /reeman/pose about 5 times per second, showing range rings,
+obstacle-threshold colouring and the nearest/front distance.
 
 The robot streams telemetry continuously on the same COM16 link; this app also
 turns on pose streaming (nav:get_pose[on]) while it is open and restores it off
@@ -49,6 +51,7 @@ import argparse
 import base64
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -208,6 +211,16 @@ class RemoteApp:
         self.map_view_status = None
         self._map_status_label = None
 
+        # Live lidar viewer state
+        self._lidar_win = None
+        self._lidar_canvas = None
+        self._lidar_polling = False
+        self._lidar_stop_evt = None
+        self._live_lidar_range = 8.0
+        self.serial_pose: Optional[tuple[float, float, float]] = None
+        self._live_lidar_status = None
+        self._live_lidar_status_label = None
+
         self.link = RobotLink(port=port, baud=baud, dry_run=dry_run)
         self.port_name = self.link.port
 
@@ -361,7 +374,13 @@ class RemoteApp:
             bg="#0f766e", fg="white", activebackground="#14b8a6", activeforeground="white",
             relief="flat", font=("Segoe UI", 10, "bold"), height=1, takefocus=0,
         )
-        self.view_map_btn.pack(fill="x", expand=True)
+        self.view_map_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.live_lidar_btn = tk.Button(
+            view_row, text="LIVE LIDAR", command=self.open_live_lidar,
+            bg="#7c3aed", fg="white", activebackground="#8b5cf6", activeforeground="white",
+            relief="flat", font=("Segoe UI", 10, "bold"), height=1, takefocus=0,
+        )
+        self.live_lidar_btn.pack(side="left", fill="x", expand=True, padx=(4, 0))
         self.map_status_var = tk.StringVar(value="mode: --")
         self.map_status_label = tk.Label(
             left, textvariable=self.map_status_var, bg=PANEL, fg=MUTED, anchor="w",
@@ -899,6 +918,243 @@ class RemoteApp:
             WARN if note else ACCENT,
         )
 
+    # ------------------------------------------------------------------ #
+    # Live lidar viewer (robot web API /reeman/laser + /reeman/pose)
+    # ------------------------------------------------------------------ #
+    def open_live_lidar(self) -> None:
+        """Open a live, continuously updating lidar scatter view around the robot."""
+        if self._lidar_win is not None:
+            try:
+                if self._lidar_win.winfo_exists():
+                    self._lidar_win.deiconify()
+                    self._lidar_win.lift()
+                    return
+            except tk.TclError:
+                pass
+        win = tk.Toplevel(self.root)
+        self._lidar_win = win
+        win.title("REEMAN Live Lidar")
+        win.configure(bg=BG)
+        win.geometry("800x820")
+        win.minsize(700, 760)
+
+        header = tk.Frame(win, bg=BG)
+        header.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(header, text="LIVE LIDAR", bg=BG, fg=TEXT,
+                 font=("Segoe UI", 14, "bold")).pack(side="left")
+        tk.Label(header, text="robot centred  |  heading up", bg=BG, fg=MUTED,
+                 font=("Consolas", 9)).pack(side="right")
+
+        controls = tk.Frame(win, bg=BG)
+        controls.pack(fill="x", padx=14, pady=(6, 4))
+        btn_kw = dict(bg=TILE, fg=TEXT, activebackground="#475569", activeforeground=TEXT,
+                      relief="flat", font=("Segoe UI", 10, "bold"), takefocus=0)
+        tk.Button(controls, text="Range -", command=lambda: self._live_range_step(-2.0),
+                  width=8, **btn_kw).pack(side="left", padx=(0, 4))
+        tk.Button(controls, text="Range +", command=lambda: self._live_range_step(2.0),
+                  width=8, **btn_kw).pack(side="left", padx=(0, 4))
+        self.live_range_label = tk.StringVar(value=f"{self._live_lidar_range:g} m")
+        tk.Label(controls, textvariable=self.live_range_label, bg=BG, fg=ACCENT,
+                 font=("Consolas", 10, "bold"), width=7).pack(side="left")
+        tk.Button(controls, text="Close", command=self._close_live_lidar,
+                  bg=TILE_STOP, fg="white", activebackground="#dc2626",
+                  activeforeground="white", relief="flat",
+                  font=("Segoe UI", 10, "bold"), width=8, takefocus=0).pack(side="right")
+
+        self._lidar_canvas = tk.Canvas(
+            win, width=760, height=640, bg="#0b1220",
+            highlightthickness=1, highlightbackground="#334155",
+        )
+        self._lidar_canvas.pack(padx=14, pady=(4, 6))
+
+        self._live_lidar_status = tk.StringVar(value="Connecting to lidar...")
+        self._live_lidar_status_label = tk.Label(
+            win, textvariable=self._live_lidar_status, bg=BG, fg=MUTED,
+            justify="left", anchor="w", wraplength=760,
+            font=("Consolas", 9),
+        )
+        self._live_lidar_status_label.pack(fill="x", padx=14, pady=(0, 10))
+
+        win.bind("<KeyPress>", self._live_key_handler)
+        win.bind("<KeyRelease>", lambda e: "break")
+        win.protocol("WM_DELETE_WINDOW", self._close_live_lidar)
+
+        if not self._lidar_polling:
+            self._lidar_polling = True
+            stop_evt = threading.Event()
+            self._lidar_stop_evt = stop_evt
+            threading.Thread(target=self._live_lidar_loop, args=(stop_evt,),
+                             daemon=True).start()
+
+    def _live_key_handler(self, event) -> str:
+        if event.keysym == "Escape":
+            self._close_live_lidar()
+        return "break"
+
+    def _close_live_lidar(self) -> None:
+        self._lidar_polling = False
+        evt = getattr(self, "_lidar_stop_evt", None)
+        if evt is not None:
+            evt.set()
+        self._lidar_stop_evt = None
+        win, self._lidar_win = self._lidar_win, None
+        self._lidar_canvas = None
+        self._live_lidar_status = None
+        self._live_lidar_status_label = None
+        if win is not None:
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def _live_range_step(self, delta: float) -> None:
+        self._live_lidar_range = max(2.0, min(20.0, self._live_lidar_range + delta))
+        if hasattr(self, "live_range_label") and self.live_range_label is not None:
+            try:
+                self.live_range_label.set(f"{self._live_lidar_range:g} m")
+            except tk.TclError:
+                pass
+
+    def _set_live_lidar_status(self, text: str, fg=MUTED) -> None:
+        if self._live_lidar_status is not None:
+            self._live_lidar_status.set(text)
+            if self._live_lidar_status_label is not None:
+                try:
+                    self._live_lidar_status_label.config(fg=fg)
+                except tk.TclError:
+                    pass
+
+    def _live_lidar_loop(self, stop_evt: threading.Event) -> None:
+        base = f"http://{self.robot_host}"
+        while not stop_evt.is_set():
+            try:
+                with urllib.request.urlopen(base + "/reeman/laser", timeout=2) as resp:
+                    laser = json.loads(resp.read().decode("utf-8", "replace"))
+                sp = self.serial_pose
+                if sp is not None:
+                    pose = {"x": sp[0], "y": sp[1], "theta": sp[2]}
+                else:
+                    with urllib.request.urlopen(base + "/reeman/pose", timeout=2) as resp:
+                        pose = json.loads(resp.read().decode("utf-8", "replace"))
+                pts = laser.get("coordinates") or []
+                if not stop_evt.is_set():
+                    self.link.queue.put(("lidar_live", (pts, pose, time.time())))
+                stop_evt.wait(0.05)
+            except Exception as exc:
+                if not stop_evt.is_set():
+                    self.link.queue.put(("lidar_live_err",
+                                         f"{type(exc).__name__}: {exc}"))
+                stop_evt.wait(0.4)
+
+    def _on_lidar_live(self, payload) -> None:
+        if self._lidar_win is None or self._lidar_canvas is None:
+            return
+        pts, pose, ts = payload
+        try:
+            self._draw_live_lidar(pts, pose, ts)
+        except tk.TclError:
+            pass
+
+    def _draw_live_lidar(self, pts, pose, ts: float) -> None:
+        canvas = self._lidar_canvas
+        if canvas is None:
+            return
+        cw, ch = 760, 640
+        cx, cy = cw // 2, ch // 2
+        R = min(cw, ch) // 2 - 28
+        max_range = self._live_lidar_range
+        scale = R / max_range
+        thresh = self.obstacle_distance
+
+        try:
+            px = float(pose.get("x", 0.0))
+            py = float(pose.get("y", 0.0))
+            th = float(pose.get("theta", 0.0))
+        except Exception:
+            px = py = th = 0.0
+
+        canvas.delete("all")
+
+        # Range rings
+        step = 1 if max_range <= 5 else 2 if max_range <= 10 else 5
+        r = step
+        while r < max_range + 1e-6:
+            rad = r * scale
+            canvas.create_oval(cx - rad, cy - rad, cx + rad, cy + rad,
+                               outline="#1e293b", width=1)
+            canvas.create_text(cx + 4, cy - rad + 8, text=f"{r:g}m", anchor="w",
+                               fill="#64748b", font=("Consolas", 8))
+            r += step
+        canvas.create_oval(cx - R, cy - R, cx + R, cy + R,
+                           outline="#334155", width=2)
+        # Heading / front cone lines
+        canvas.create_line(cx, cy, cx, cy - R, fill="#334155", dash=(4, 4))
+        cone = math.radians(15.0)
+        for sgn in (-1, 1):
+            x2 = cx + sgn * math.sin(cone) * R
+            y2 = cy - math.cos(cone) * R
+            canvas.create_line(cx, cy, x2, y2, fill="#334155", dash=(2, 5))
+        canvas.create_text(cx, 16, text="FRONT", fill="#64748b",
+                           font=("Consolas", 9, "bold"))
+
+        c, s = math.cos(th), math.sin(th)
+        shown = 0
+        front_min: Optional[float] = None
+        nearest: Optional[float] = None
+        for pt in pts:
+            try:
+                x, y = float(pt[0]), float(pt[1])
+            except Exception:
+                continue
+            dx, dy = x - px, y - py
+            fwd = dx * c + dy * s
+            left = -dx * s + dy * c
+            dist = math.hypot(fwd, left)
+            if dist > max_range:
+                continue
+            shown += 1
+            if nearest is None or dist < nearest:
+                nearest = dist
+            ang = abs(math.degrees(math.atan2(left, fwd)))
+            in_front = fwd > 0 and ang <= 15.0
+            if in_front and (front_min is None or dist < front_min):
+                front_min = dist
+            sx = cx - left * scale
+            sy = cy - fwd * scale
+            if in_front and dist < thresh:
+                color = "#ef4444"
+                dot = 2.4
+            elif dist < thresh:
+                color = "#f59e0b"
+                dot = 2.0
+            elif dist < thresh * 2:
+                color = "#facc15"
+                dot = 1.8
+            else:
+                color = "#38bdf8"
+                dot = 1.6
+            canvas.create_oval(sx - dot, sy - dot, sx + dot, sy + dot,
+                               fill=color, outline=color)
+
+        # Robot marker (triangle pointing up)
+        canvas.create_polygon(cx, cy - 11, cx - 8, cy + 9, cx, cy + 4, cx + 8, cy + 9,
+                              fill="#22c55e", outline="#052e16", width=2)
+        canvas.create_oval(cx - 2, cy - 2, cx + 2, cy + 2, fill="#052e16", outline="")
+
+        obstacle = front_min is not None and front_min < thresh
+        front_txt = f"{front_min:.2f} m" if front_min is not None else "--"
+        near_txt = f"{nearest:.2f} m" if nearest is not None else "--"
+        stamp = time.strftime("%H:%M:%S", time.localtime(ts))
+        lines = [
+            f"points shown: {shown}/{len(pts)}   nearest: {near_txt}   "
+            f"front (cast within +/-15 deg): {front_txt}",
+            f"pose: x={px:.2f}  y={py:.2f}  heading={math.degrees(th):.1f} deg   "
+            f"range: {max_range:g} m   updated: {stamp}",
+        ]
+        if obstacle:
+            lines.insert(0, f"OBSTACLE AHEAD: {front_min:.2f} m < {thresh:.2f} m limit - forward blocked")
+        self._set_live_lidar_status("\n".join(lines), DANGER if obstacle else ACCENT)
+
     def _update_mode_ui(self, n: int) -> None:
         self.robot_mode = n
         name = _MODES.get(n, "unknown")
@@ -980,6 +1236,15 @@ class RemoteApp:
                 if kind == "map_err":
                     self._on_map_error(text)
                     continue
+                if kind == "lidar_live":
+                    self._on_lidar_live(text)
+                    continue
+                if kind == "lidar_live_err":
+                    if self._lidar_win is not None:
+                        self._set_live_lidar_status(
+                            f"Live lidar error from http://{self.robot_host}: {text}", WARN
+                        )
+                    continue
                 self._handle_frame(text)
         except queue.Empty:
             pass
@@ -994,6 +1259,7 @@ class RemoteApp:
         m = _POSE_RE.match(text)
         if m:
             x, y, heading = (float(g) for g in m.groups())
+            self.serial_pose = (x, y, heading)
             self.pose_x.set(f"{x:.2f}")
             self.pose_y.set(f"{y:.2f}")
             self.pose_h.set(f"{heading:.2f}")
@@ -1080,6 +1346,9 @@ class RemoteApp:
     # ------------------------------------------------------------------ #
     def on_close(self) -> None:
         try:
+            self._lidar_polling = False
+            if self._lidar_stop_evt is not None:
+                self._lidar_stop_evt.set()
             self.pressed.clear()
             try:
                 self._send_stop()

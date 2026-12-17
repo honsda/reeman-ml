@@ -157,6 +157,13 @@ again. Lidar reporting is switched off (`switch_lidar[off]`) on exit.
 - **SAVE MAP** stops the robot, sends `save_map`, and the robot returns to
   navigation mode (`model:1`); the status line confirms the map was saved.
   **SAVE MAP** is only enabled while the robot reports mapping mode.
+- **LIVE LIDAR** opens a real-time robot-centred lidar plot. It polls the robot's
+  web API `GET http://<host>/reeman/laser` (world-frame scan points) and uses the
+  streamed pose (or `GET /reeman/pose` as fallback) to redraw the cloud several
+  times per second with the robot's heading pointing up. It shows range rings
+  (Range -/+ to change), the nearest point, and the closest point in the front
+  ±15° cone; points closer than the `--obstacle-distance` limit are highlighted
+  red/orange and the status line warns **OBSTACLE AHEAD**.
 - **VIEW MAP** downloads the current map image from the robot's web API
   (`GET http://<host>/reeman/current_map` then
   `POST http://<host>/download/export_map` with `{"name": "<map id>"}`) and opens

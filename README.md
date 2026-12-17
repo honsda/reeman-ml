@@ -121,7 +121,7 @@ A tkinter GUI remote controller with live pose/telemetry display:
 python reeman_remote.py                  # opens the controller window
 python reeman_remote.py --speed 25       # start slower
 python reeman_remote.py --rate 10        # continuous command rate in Hz (default 10)
-python reeman_remote.py --obstacle-distance 0.5   # lidar stop distance in meters (default 0.5)
+python reeman_remote.py --obstacle-distance 0.8   # lidar stop distance in meters (default 0.8)
 python reeman_remote.py --no-lidar       # disable lidar obstacle stop
 python reeman_remote.py --host 10.7.101.254   # robot IP for the map viewer
 python reeman_remote.py --dry-run        # preview UI without serial/robot movement
@@ -144,9 +144,11 @@ Controls:
 ### Lidar obstacle stop
 On startup the controller sends `switch_lidar[on]` and reads the robot's
 `laser[<meters>]` front-distance frames (about 1.5 Hz). The front distance is
-shown in the telemetry panel. If it drops below `--obstacle-distance` (default
-0.5 m), forward motion is blocked and the robot is stopped immediately
-(`move[0,0]`, center tile shows **BLOCKED**); reversing and turning still work so
+shown in the telemetry panel and in a banner at the top of the window. If it
+drops below `--obstacle-distance` (default 0.8 m), forward motion is blocked
+immediately, `move[0,0]` is streamed continuously while the forward key stays
+held (so the robot stops even if you keep pressing), and the top banner turns red
+with **OBSTACLE AHEAD - FORWARD BLOCKED**; reversing and turning still work so
 you can back away. The controller resumes forward motion once the path is clear
 again. Lidar reporting is switched off (`switch_lidar[off]`) on exit.
 

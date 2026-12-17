@@ -19,9 +19,10 @@ and releasing it sends move[0,0] instantly.
 
 Lidar obstacle stop: the app turns on the lidar distance report
 (switch_lidar[on]) and reads laser[<meters>] frames. While the measured front
-distance is below --obstacle-distance (default 0.5 m), forward motion is blocked
-and the robot is stopped; reversing and turning remain available so you can back
-away. Lidar is switched off again on exit.
+distance is below --obstacle-distance (default 0.8 m), forward motion is blocked,
+the stop command is streamed continuously while the key stays held, and a red
+OBSTACLE AHEAD banner is shown at the top; reversing and turning remain available
+so you can back away. Lidar is switched off again on exit.
 
 Mapping: the "Start Mapping" button sends model:mapping (robot enters mapping
 mode, model:2). Drive around with the arrow keys to map the area, then click
@@ -40,7 +41,7 @@ on exit.
 Usage:
     python reeman_remote.py
     python reeman_remote.py --speed 40
-    python reeman_remote.py --rate 10 --obstacle-distance 0.5
+    python reeman_remote.py --rate 10 --obstacle-distance 0.8
     python reeman_remote.py --host 10.7.101.254   # robot IP for the map viewer
     python reeman_remote.py --dry-run     # preview UI, do not open serial
 """
@@ -163,7 +164,7 @@ class RemoteApp:
         baud: int = 115200,
         speed: int = 35,
         rate_hz: float = 10.0,
-        obstacle_distance: float = 0.5,
+        obstacle_distance: float = 0.8,
         no_lidar: bool = False,
         robot_host: Optional[str] = None,
         dry_run: bool = False,
@@ -232,6 +233,7 @@ class RemoteApp:
 
         self._build_ui()
         self._bind_keys()
+        self._update_lidar_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         # Startup handshake (all read-only / pose stream enable)
@@ -272,6 +274,13 @@ class RemoteApp:
             text=("DRY RUN (no robot)" if self.dry_run else f"CONNECTED  {self.port_name} @ 115200"),
             bg=BG, fg=(WARN if self.dry_run else ACCENT), font=("Consolas", 10, "bold"))
         self.conn_label.pack(side="right")
+
+        # Prominent top banner: obstacle prevention status / warning
+        self.obstacle_banner = tk.Label(
+            self.root, text="", bg="#1e293b", fg=MUTED, anchor="w", padx=12, pady=7,
+            font=("Segoe UI", 11, "bold"),
+        )
+        self.obstacle_banner.pack(fill="x", padx=16, pady=(0, 6))
 
         body = tk.Frame(self.root, bg=BG)
         body.pack(fill="both", expand=True, padx=16, pady=(4, 8))
@@ -598,7 +607,17 @@ class RemoteApp:
         if self.pressed:
             cmd = self._compute_command()
             if cmd == "move[0,0]":
-                self._send_stop()
+                if self.obstacle_blocked:
+                    # Keep streaming stop while forward is held against an obstacle.
+                    now = time.time()
+                    if (self.last_move_cmd != "move[0,0]"
+                            or now - self._last_motion_send >= self._send_period):
+                        self.link.send("move[0,0]")
+                        self.last_move_cmd = "move[0,0]"
+                        self._last_motion_send = now
+                    self._refresh_visuals(cmd)
+                else:
+                    self._send_stop()
             else:
                 now = time.time()
                 if now - self._last_motion_send >= self._send_period:
@@ -633,16 +652,31 @@ class RemoteApp:
     # ------------------------------------------------------------------ #
     # Lidar display and mapping actions
     # ------------------------------------------------------------------ #
+    def _set_obstacle_banner(self, text: str, fg: str, bg: str) -> None:
+        try:
+            self.obstacle_banner.config(text=text, fg=fg, bg=bg)
+        except (AttributeError, tk.TclError):
+            pass
+
     def _update_lidar_ui(self, force_stop: bool = False) -> None:
         if not self.lidar_enabled:
             self.lidar_var.set("lidar: disabled")
             self.lidar_label.config(fg=MUTED, bg=BG)
+            self._set_obstacle_banner(
+                "OBSTACLE PREVENTION OFF (--no-lidar)", MUTED, "#1e293b"
+            )
             return
         if self.lidar_distance is None:
+            self._set_obstacle_banner(
+                "OBSTACLE PREVENTION ON - waiting for lidar front distance...", WARN, "#1e293b"
+            )
             return
         if time.time() - self.lidar_last_time > self.lidar_stale_s:
             self.lidar_var.set("lidar: no data (stale)")
             self.lidar_label.config(fg=WARN, bg=BG)
+            self._set_obstacle_banner(
+                "LIDAR NO DATA (stale) - obstacle prevention inactive", WARN, "#1e293b"
+            )
             return
         d = self.lidar_distance
         if d < self.obstacle_distance:
@@ -650,11 +684,19 @@ class RemoteApp:
                 f"OBSTACLE AHEAD  {d:.2f} m  (limit {self.obstacle_distance:.2f} m) - forward blocked"
             )
             self.lidar_label.config(fg="#ffffff", bg="#7f1d1d")
+            self._set_obstacle_banner(
+                f"OBSTACLE AHEAD  {d:.2f} m  -  FORWARD BLOCKED  (auto-stop below {self.obstacle_distance:.2f} m)",
+                "#ffffff", "#7f1d1d",
+            )
         else:
             self.lidar_var.set(
                 f"lidar front: {d:.2f} m  (clear, stop below {self.obstacle_distance:.2f} m)"
             )
             self.lidar_label.config(fg=ACCENT, bg=BG)
+            self._set_obstacle_banner(
+                f"OBSTACLE PREVENTION ON  -  front {d:.2f} m  -  forward stops below {self.obstacle_distance:.2f} m",
+                "#86efac", "#052e16",
+            )
 
     def start_mapping(self) -> None:
         self.pressed.clear()
@@ -1394,8 +1436,8 @@ def main() -> int:
     ap.add_argument("--speed", type=int, default=35, help="initial drive/turn speed 1-100 (default 35)")
     ap.add_argument("--rate", type=float, default=10.0,
                     help="continuous command rate in Hz while a key is held (default 10)")
-    ap.add_argument("--obstacle-distance", type=float, default=0.5,
-                    help="stop forward motion when lidar front distance is below this many meters (default 0.5)")
+    ap.add_argument("--obstacle-distance", type=float, default=0.8,
+                    help="stop forward motion when lidar front distance is below this many meters (default 0.8)")
     ap.add_argument("--no-lidar", action="store_true",
                     help="do not enable the lidar obstacle-stop report")
     ap.add_argument("--host", default=None,

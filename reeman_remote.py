@@ -1,0 +1,855 @@
+#!/usr/bin/env python3
+"""REEMAN arrow-key desktop remote controller (tkinter GUI).
+
+Controls:
+    Up / Down      drive forward / backward while held (continuous stream)
+    Left / Right   turn left / right while held
+    combinations   e.g. Up + Left drives forward while turning
+    Space          emergency stop (also a big STOP button)
+    + / -          adjust drive/turn speed (1-100, default 35)
+    T              invert left/right turn direction (if reversed)
+    Esc            stop and quit
+
+Each move[...] command from the robot is only a single timed motion step, so the
+controller re-sends the current velocity command continuously at --rate Hz (10 Hz
+by default) while any arrow key is held, and sends move[0,0] when stopped.
+
+Motion is immediate (no ramp): pressing a key jumps straight to the target speed
+and releasing it sends move[0,0] instantly.
+
+Lidar obstacle stop: the app turns on the lidar distance report
+(switch_lidar[on]) and reads laser[<meters>] frames. While the measured front
+distance is below --obstacle-distance (default 0.5 m), forward motion is blocked
+and the robot is stopped; reversing and turning remain available so you can back
+away. Lidar is switched off again on exit.
+
+Mapping: the "Start Mapping" button sends model:mapping (robot enters mapping
+mode, model:2). Drive around with the arrow keys to map the area, then click
+"Save Map" which stops the robot, sends save_map, and returns to navigation mode
+(model:1).
+
+The robot streams telemetry continuously on the same COM16 link; this app also
+turns on pose streaming (nav:get_pose[on]) while it is open and restores it off
+on exit.
+
+Usage:
+    python reeman_remote.py
+    python reeman_remote.py --speed 40
+    python reeman_remote.py --rate 10 --obstacle-distance 0.5
+    python reeman_remote.py --dry-run     # preview UI, do not open serial
+"""
+
+from __future__ import annotations
+
+import argparse
+import queue
+import re
+import sys
+import threading
+import time
+import tkinter as tk
+from typing import Optional
+
+import serial
+
+from robot_monitor import FrameParser, auto_port, build_frame, decode_payload
+
+# Colour palette
+BG = "#0f172a"
+PANEL = "#1e293b"
+TILE = "#334155"
+TILE_ACTIVE = "#22c55e"
+TILE_STOP = "#b91c1c"
+TEXT = "#f8fafc"
+MUTED = "#94a3b8"
+ACCENT = "#22c55e"
+DANGER = "#ef4444"
+INFO = "#38bdf8"
+WARN = "#f59e0b"
+
+MOTION_KEYS = ("Up", "Down", "Left", "Right")
+
+_POSE_RE = re.compile(
+    r"^nav:(?:time_)?pose\[([+-]?\d+(?:\.\d+)?),([+-]?\d+(?:\.\d+)?),([+-]?\d+(?:\.\d+)?)"
+)
+_MODEL_RE = re.compile(r"^model:(\d+)$")
+_LASER_RE = re.compile(r"^laser\[([+-]?\d+(?:\.\d+)?)\]")
+_IP_RE = re.compile(r"^ip:([^:]*):(.+)$")
+_MODES = {1: "navigation", 2: "mapping", 3: "incremental mapping"}
+
+
+class RobotLink:
+    """Thread-safe serial link with a background reader pushing frame text to a queue."""
+
+    def __init__(self, port: Optional[str] = None, baud: int = 115200, dry_run: bool = False):
+        self.dry_run = dry_run
+        self.port = port or auto_port()
+        self.baud = baud
+        self.queue: "queue.Queue[tuple]" = queue.Queue()
+        self.sent: list[str] = []
+        self._write_lock = threading.Lock()
+        self._ser: Optional[serial.Serial] = None
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._parser = FrameParser()
+        if not dry_run:
+            self._ser = serial.Serial(self.port, baud, timeout=0.05)
+            self._running = True
+            self._thread = threading.Thread(target=self._reader, daemon=True)
+            self._thread.start()
+
+    def _reader(self) -> None:
+        assert self._ser is not None
+        while self._running:
+            try:
+                data = self._ser.read(4096)
+            except Exception as exc:
+                self.queue.put(("error", str(exc)))
+                break
+            if not data:
+                continue
+            for frame in self._parser.feed(data):
+                self.queue.put(("frame", frame.text))
+
+    def send(self, cmd: str) -> None:
+        self.sent.append(cmd)
+        if self.dry_run:
+            return
+        try:
+            with self._write_lock:
+                if self._ser and self._ser.is_open:
+                    self._ser.write(build_frame(cmd))
+                    self._ser.flush()
+        except Exception as exc:
+            self.queue.put(("error", str(exc)))
+
+    def close(self) -> None:
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if self._ser is not None:
+            try:
+                if self._ser.is_open:
+                    self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+
+
+class RemoteApp:
+    def __init__(
+        self,
+        port: Optional[str] = None,
+        baud: int = 115200,
+        speed: int = 35,
+        rate_hz: float = 10.0,
+        obstacle_distance: float = 0.5,
+        no_lidar: bool = False,
+        dry_run: bool = False,
+    ):
+        self.dry_run = dry_run
+        self.speed = max(1, min(100, int(speed)))
+        self.rate_hz = max(1.0, min(50.0, float(rate_hz)))
+        self._send_period = 1.0 / self.rate_hz
+        self._last_motion_send = 0.0
+        self._motion_job = None
+        self.invert_turn = False
+        self.pressed: set[str] = set()
+        self.last_move_cmd: str = "move[0,0]"
+        self.ignore_replies = False
+
+        # Lidar / obstacle state
+        self.lidar_enabled = not no_lidar
+        self.obstacle_distance = max(0.05, float(obstacle_distance))
+        self.lidar_distance: Optional[float] = None
+        self.lidar_last_time = 0.0
+        self.lidar_stale_s = 3.0
+        self.obstacle_blocked = False
+        self._lidar_stale_flag = False
+
+        # Mapping state
+        self.robot_mode: Optional[int] = None
+        self._saving_map = False
+        self._mapping_pending = False
+
+        self.link = RobotLink(port=port, baud=baud, dry_run=dry_run)
+        self.port_name = self.link.port
+
+        self.root = tk.Tk()
+        self.root.title(f"REEMAN Remote Control - {self.port_name} @ {baud}")
+        self.root.configure(bg=BG)
+        self.root.geometry("980x740")
+        self.root.minsize(920, 700)
+
+        self._build_ui()
+        self._bind_keys()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        # Startup handshake (all read-only / pose stream enable)
+        if not self.dry_run:
+            self.link.send("nav:get_pose[on]")
+            if self.lidar_enabled:
+                self.link.send("switch_lidar[on]")
+            self.link.send("keep_connect")
+            self.link.send("hostname:get")
+            self.link.send("model:request")
+            self.link.send("ip:request")
+
+        self._last_heartbeat = time.time()
+        self._poll_job = self.root.after(50, self._poll)
+        self._heartbeat_job = self.root.after(5000, self._heartbeat)
+        self._motion_job = self.root.after(int(self._send_period * 1000), self._motion_tick)
+        self.root.after(50, self._grab_focus)
+
+    # ------------------------------------------------------------------ #
+    # UI construction
+    # ------------------------------------------------------------------ #
+    def _panel(self, parent, **kw):
+        return tk.Frame(parent, bg=PANEL, bd=0, highlightthickness=1,
+                        highlightbackground="#334155", **kw)
+
+    def _section_label(self, parent, text, fg=MUTED):
+        return tk.Label(parent, text=text, bg=PANEL, fg=fg, font=("Segoe UI", 9, "bold"),
+                        anchor="w")
+
+    def _build_ui(self) -> None:
+        # Header bar
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill="x", padx=16, pady=(12, 6))
+        tk.Label(header, text="REEMAN REMOTE CONTROL", bg=BG, fg=TEXT,
+                 font=("Segoe UI", 16, "bold")).pack(side="left")
+        self.conn_label = tk.Label(
+            header,
+            text=("DRY RUN (no robot)" if self.dry_run else f"CONNECTED  {self.port_name} @ 115200"),
+            bg=BG, fg=(WARN if self.dry_run else ACCENT), font=("Consolas", 10, "bold"))
+        self.conn_label.pack(side="right")
+
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(fill="both", expand=True, padx=16, pady=(4, 8))
+        body.columnconfigure(0, weight=1)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        # ---------------- Left: drive pad ----------------
+        left = self._panel(body)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        tk.Label(left, text="DRIVE", bg=PANEL, fg=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        tk.Label(left, text="Hold arrow keys to drive continuously; release to stop",
+                 bg=PANEL, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w", padx=14)
+
+        pad = tk.Frame(left, bg=PANEL)
+        pad.pack(pady=(12, 6))
+        for c in range(3):
+            pad.columnconfigure(c, weight=1, uniform="pad")
+        for r in range(3):
+            pad.rowconfigure(r, weight=1, uniform="pad")
+
+        tile_font = ("Segoe UI Symbol", 30, "bold")
+        tile_kw = dict(width=4, height=1, font=tile_font, bg=TILE, fg=TEXT,
+                       relief="flat", bd=0)
+
+        self.up_tile = tk.Label(pad, text="\u25b2", **tile_kw)
+        self.up_tile.grid(row=0, column=1, padx=5, pady=5, sticky="nsew")
+        self.left_tile = tk.Label(pad, text="\u25c0", **tile_kw)
+        self.left_tile.grid(row=1, column=0, padx=5, pady=5, sticky="nsew")
+        self.right_tile = tk.Label(pad, text="\u25b6", **tile_kw)
+        self.right_tile.grid(row=1, column=2, padx=5, pady=5, sticky="nsew")
+        self.down_tile = tk.Label(pad, text="\u25bc", **tile_kw)
+        self.down_tile.grid(row=2, column=1, padx=5, pady=5, sticky="nsew")
+
+        self.state_tile = tk.Label(pad, text="IDLE", bg=PANEL, fg=MUTED,
+                                   font=("Segoe UI", 11, "bold"), width=8, height=3)
+        self.state_tile.grid(row=1, column=1, padx=5, pady=5, sticky="nsew")
+        tk.Label(pad, text="\u2191", bg=PANEL, fg="#475569",
+                 font=("Segoe UI", 9)).grid(row=0, column=2)
+        tk.Label(pad, text="\u2193", bg=PANEL, fg="#475569",
+                 font=("Segoe UI", 9)).grid(row=2, column=2)
+
+        # Speed controls
+        speed_row = tk.Frame(left, bg=PANEL)
+        speed_row.pack(fill="x", padx=16, pady=(8, 2))
+        tk.Label(speed_row, text="Speed:", bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 10)).pack(side="left")
+        tk.Button(speed_row, text=" - ", command=lambda: self.change_speed(-5),
+                  bg=TILE, fg=TEXT, activebackground="#475569", activeforeground=TEXT,
+                  relief="flat", font=("Consolas", 12, "bold"), width=3,
+                  takefocus=0).pack(side="left", padx=(8, 4))
+        self.speed_label = tk.Label(speed_row, text=f"{self.speed}%", bg=PANEL, fg=TEXT,
+                                    font=("Consolas", 15, "bold"), width=5)
+        self.speed_label.pack(side="left")
+        tk.Button(speed_row, text=" + ", command=lambda: self.change_speed(5),
+                  bg=TILE, fg=TEXT, activebackground="#475569", activeforeground=TEXT,
+                  relief="flat", font=("Consolas", 12, "bold"), width=3,
+                  takefocus=0).pack(side="left", padx=(4, 8))
+        tk.Label(speed_row, text="(+ / - keys)", bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(side="left")
+
+        self.turn_label = tk.Label(left, text="Turn direction: normal (L = left, R = right)",
+                                   bg=PANEL, fg=MUTED, font=("Segoe UI", 9))
+        self.turn_label.pack(anchor="w", padx=16, pady=(4, 0))
+
+        # Stop button
+        self.stop_btn = tk.Button(
+            left, text="STOP  (Space)", command=self.emergency_stop,
+            bg=TILE_STOP, fg="white", activebackground="#dc2626", activeforeground="white",
+            relief="flat", font=("Segoe UI", 14, "bold"), height=2, takefocus=0,
+        )
+        self.stop_btn.pack(fill="x", padx=16, pady=(10, 8))
+
+        self.cmd_label = tk.Label(left, text="command: move[0,0] (idle)",
+                                  bg=PANEL, fg=INFO, font=("Consolas", 10))
+        self.cmd_label.pack(anchor="w", padx=16, pady=(0, 6))
+
+        # Mapping controls
+        tk.Frame(left, bg="#334155", height=1).pack(fill="x", padx=16, pady=(4, 6))
+        map_row = tk.Frame(left, bg=PANEL)
+        map_row.pack(fill="x", padx=16, pady=(0, 2))
+        self.map_btn = tk.Button(
+            map_row, text="START MAPPING", command=self.start_mapping,
+            bg="#2563eb", fg="white", activebackground="#3b82f6", activeforeground="white",
+            relief="flat", font=("Segoe UI", 10, "bold"), height=2, takefocus=0,
+        )
+        self.map_btn.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.save_btn = tk.Button(
+            map_row, text="SAVE MAP", command=self.save_map,
+            bg=TILE, fg=MUTED, activebackground="#475569", activeforeground=TEXT,
+            relief="flat", font=("Segoe UI", 10, "bold"), height=2, takefocus=0,
+            state="disabled",
+        )
+        self.save_btn.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self.map_status_var = tk.StringVar(value="mode: --")
+        self.map_status_label = tk.Label(
+            left, textvariable=self.map_status_var, bg=PANEL, fg=MUTED, anchor="w",
+            justify="left", wraplength=400, font=("Segoe UI", 9),
+        )
+        self.map_status_label.pack(fill="x", padx=16, pady=(2, 10))
+
+        # ---------------- Right: telemetry ----------------
+        right = self._panel(body)
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        tk.Label(right, text="TELEMETRY", bg=PANEL, fg=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=14, pady=(12, 4))
+
+        # Pose block
+        pose_box = tk.Frame(right, bg=BG)
+        pose_box.pack(fill="x", padx=14, pady=(2, 8))
+        self.pose_x = tk.StringVar(value="--")
+        self.pose_y = tk.StringVar(value="--")
+        self.pose_h = tk.StringVar(value="--")
+        self.pose_deg = tk.StringVar(value="--")
+        for col, (title, var) in enumerate(
+            (("X (m)", self.pose_x), ("Y (m)", self.pose_y), ("HEADING", self.pose_h))
+        ):
+            box = tk.Frame(pose_box, bg=BG)
+            box.grid(row=0, column=col, sticky="w", padx=(0, 16))
+            tk.Label(box, text=title, bg=BG, fg=MUTED, font=("Segoe UI", 8, "bold")).pack(anchor="w")
+            tk.Label(box, textvariable=var, bg=BG, fg=ACCENT,
+                     font=("Consolas", 17, "bold")).pack(anchor="w")
+        tk.Label(pose_box, textvariable=self.pose_deg, bg=BG, fg=MUTED,
+                 font=("Consolas", 9)).grid(row=1, column=0, columnspan=3, sticky="w")
+
+        # Lidar / front obstacle banner
+        self.lidar_var = tk.StringVar(
+            value=("lidar: disabled" if not self.lidar_enabled else "lidar: waiting for data...")
+        )
+        self.lidar_label = tk.Label(
+            right, textvariable=self.lidar_var, bg=BG, fg=INFO, anchor="w",
+            font=("Consolas", 11, "bold"), padx=10, pady=6,
+        )
+        self.lidar_label.pack(fill="x", padx=14, pady=(0, 6))
+
+        # Info block
+        self.info_host = tk.StringVar(value="--")
+        self.info_mode = tk.StringVar(value="--")
+        self.info_ip = tk.StringVar(value="--")
+        self.info_reply = tk.StringVar(value="")
+        for label, var in (
+            ("robot", self.info_host),
+            ("mode", self.info_mode),
+            ("network", self.info_ip),
+        ):
+            row = tk.Frame(right, bg=PANEL)
+            row.pack(fill="x", padx=14, pady=1)
+            tk.Label(row, text=label, bg=PANEL, fg=MUTED, width=8, anchor="w",
+                     font=("Segoe UI", 9)).pack(side="left")
+            tk.Label(row, textvariable=var, bg=PANEL, fg=TEXT, anchor="w",
+                     font=("Consolas", 9)).pack(side="left", fill="x", expand=True)
+
+        tk.Frame(right, bg="#334155", height=1).pack(fill="x", padx=14, pady=(8, 6))
+
+        # Live telemetry lines
+        self.tel_battery = tk.StringVar(value="--")
+        self.tel_wheel = tk.StringVar(value="--")
+        self.tel_current = tk.StringVar(value="--")
+        self.tel_sensors = tk.StringVar(value="--")
+        self.tel_fitness = tk.StringVar(value="--")
+        self.tel_core = tk.StringVar(value="--")
+
+        tel_grid = tk.Frame(right, bg=PANEL)
+        tel_grid.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        tel_grid.columnconfigure(1, weight=1)
+        rows = (
+            ("battery", self.tel_battery),
+            ("sensors", self.tel_sensors),
+            ("wheel", self.tel_wheel),
+            ("current", self.tel_current),
+            ("core", self.tel_core),
+            ("fitness", self.tel_fitness),
+        )
+        for r, (name, var) in enumerate(rows):
+            tk.Label(tel_grid, text=name, bg=PANEL, fg=MUTED, anchor="nw", width=8,
+                     font=("Segoe UI", 9)).grid(row=r, column=0, sticky="nw", pady=2)
+            tk.Label(tel_grid, textvariable=var, bg=PANEL, fg=TEXT, anchor="nw",
+                     justify="left", wraplength=370,
+                     font=("Consolas", 9)).grid(row=r, column=1, sticky="nw", pady=2)
+
+        self.last_reply_label = tk.Label(right, textvariable=self.info_reply, bg=PANEL,
+                                         fg=WARN, anchor="w", font=("Consolas", 8))
+        self.last_reply_label.pack(fill="x", padx=14, pady=(0, 8))
+
+        # Footer legend
+        footer = tk.Label(
+            self.root,
+            text="\u2191 Forward   \u2193 Backward   \u2190 / \u2192 Turn   Space STOP   "
+                 "+/- Speed   T Invert turn   Esc Quit",
+            bg=BG, fg=MUTED, font=("Segoe UI", 9),
+        )
+        footer.pack(fill="x", padx=16, pady=(0, 10))
+
+    def _bind_keys(self) -> None:
+        self.root.bind_all("<KeyPress>", self.on_key_press)
+        self.root.bind_all("<KeyRelease>", self.on_key_release)
+        self.root.bind("<FocusOut>", self.on_focus_out)
+        self.root.bind("<Escape>", lambda e: self.on_close())
+
+    def _grab_focus(self) -> None:
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ #
+    # Key handling
+    # ------------------------------------------------------------------ #
+    def on_focus_out(self, event) -> None:
+        # Safety: stop immediately if the window loses focus while active.
+        if event.widget is self.root and (self.pressed or self.last_move_cmd != "move[0,0]"):
+            self.emergency_stop()
+
+    def on_key_press(self, event) -> Optional[str]:
+        key = event.keysym
+        if key in MOTION_KEYS:
+            if key not in self.pressed:
+                self.pressed.add(key)
+                self._apply_motion()
+            return "break"
+        if key == "space":
+            self.emergency_stop()
+            return "break"
+        if key in ("plus", "equal", "KP_Add"):
+            self.change_speed(5)
+            return "break"
+        if key in ("minus", "KP_Subtract"):
+            self.change_speed(-5)
+            return "break"
+        if key in ("t", "T"):
+            self.invert_turn = not self.invert_turn
+            self.turn_label.config(
+                text="Turn direction: INVERTED (L = right, R = left)"
+                if self.invert_turn
+                else "Turn direction: normal (L = left, R = right)",
+                fg=(WARN if self.invert_turn else MUTED),
+            )
+            self._apply_motion()
+            return "break"
+        return None
+
+    def on_key_release(self, event) -> Optional[str]:
+        key = event.keysym
+        if key in MOTION_KEYS:
+            self.pressed.discard(key)
+            self._apply_motion()
+            return "break"
+        return None
+
+    # ------------------------------------------------------------------ #
+    # Motion logic
+    # ------------------------------------------------------------------ #
+    def _target_velocity(self) -> tuple[float, float]:
+        up = "Up" in self.pressed
+        down = "Down" in self.pressed
+        left = "Left" in self.pressed
+        right = "Right" in self.pressed
+        speed = self.speed
+
+        linear = 0
+        if up and not down:
+            linear = speed
+        elif down and not up:
+            linear = -speed
+
+        turn_dir = 0
+        if left and not right:
+            turn_dir = 1
+        elif right and not left:
+            turn_dir = -1
+        if self.invert_turn:
+            turn_dir = -turn_dir
+        angular = turn_dir * speed
+        return linear, angular
+
+    def _obstacle_in_front(self) -> bool:
+        """True when fresh lidar data says something is closer than the threshold."""
+        if not self.lidar_enabled or self.lidar_distance is None:
+            return False
+        if time.time() - self.lidar_last_time > self.lidar_stale_s:
+            return False
+        return self.lidar_distance < self.obstacle_distance
+
+    def _compute_command(self) -> str:
+        """Instant velocity command for the currently held keys (with obstacle block)."""
+        linear, angular = self._target_velocity()
+        if linear > 0 and self._obstacle_in_front():
+            linear = 0
+            if not self.obstacle_blocked:
+                self.obstacle_blocked = True
+                self._update_lidar_ui(force_stop=True)
+        else:
+            self.obstacle_blocked = False
+        return f"move[{linear},{angular}]"
+
+    def _apply_motion(self) -> None:
+        """Send the velocity immediately (key change / speed change / turn flip)."""
+        cmd = self._compute_command()
+        if cmd == "move[0,0]":
+            self._send_stop()
+        else:
+            self.link.send(cmd)
+            self.last_move_cmd = cmd
+            self._last_motion_send = time.time()
+            self._refresh_visuals(cmd)
+
+    def _motion_tick(self) -> None:
+        """Continuously re-send the held velocity command at --rate Hz."""
+        if self.pressed:
+            cmd = self._compute_command()
+            if cmd == "move[0,0]":
+                self._send_stop()
+            else:
+                now = time.time()
+                if now - self._last_motion_send >= self._send_period:
+                    self.link.send(cmd)
+                    self.last_move_cmd = cmd
+                    self._last_motion_send = now
+                    self._refresh_visuals(cmd)
+        elif self.last_move_cmd != "move[0,0]":
+            self._send_stop()
+        self._motion_job = self.root.after(
+            max(5, int(self._send_period * 1000 / 2)), self._motion_tick
+        )
+
+    def _send_stop(self) -> None:
+        if self.last_move_cmd != "move[0,0]":
+            self.link.send("move[0,0]")
+            self.last_move_cmd = "move[0,0]"
+        self._refresh_visuals("move[0,0]")
+
+    def emergency_stop(self) -> None:
+        self.pressed.clear()
+        self._send_stop()
+        self._grab_focus()
+
+    def change_speed(self, delta: int) -> None:
+        self.speed = max(1, min(100, self.speed + delta))
+        self.speed_label.config(text=f"{self.speed}%")
+        if self.pressed:
+            self._apply_motion()
+        self._grab_focus()
+
+    # ------------------------------------------------------------------ #
+    # Lidar display and mapping actions
+    # ------------------------------------------------------------------ #
+    def _update_lidar_ui(self, force_stop: bool = False) -> None:
+        if not self.lidar_enabled:
+            self.lidar_var.set("lidar: disabled")
+            self.lidar_label.config(fg=MUTED, bg=BG)
+            return
+        if self.lidar_distance is None:
+            return
+        if time.time() - self.lidar_last_time > self.lidar_stale_s:
+            self.lidar_var.set("lidar: no data (stale)")
+            self.lidar_label.config(fg=WARN, bg=BG)
+            return
+        d = self.lidar_distance
+        if d < self.obstacle_distance:
+            self.lidar_var.set(
+                f"OBSTACLE AHEAD  {d:.2f} m  (limit {self.obstacle_distance:.2f} m) - forward blocked"
+            )
+            self.lidar_label.config(fg="#ffffff", bg="#7f1d1d")
+        else:
+            self.lidar_var.set(
+                f"lidar front: {d:.2f} m  (clear, stop below {self.obstacle_distance:.2f} m)"
+            )
+            self.lidar_label.config(fg=ACCENT, bg=BG)
+
+    def start_mapping(self) -> None:
+        self.pressed.clear()
+        self._send_stop()
+        self._saving_map = False
+        self._mapping_pending = True
+        self.map_status_var.set("Switching to mapping mode...")
+        self.map_status_label.config(fg=WARN)
+        self.link.send("model:mapping")
+        self._grab_focus()
+
+    def save_map(self) -> None:
+        if self.robot_mode != 2:
+            self.map_status_var.set("Not in mapping mode: click START MAPPING first.")
+            self.map_status_label.config(fg=WARN)
+            return
+        self.pressed.clear()
+        self._send_stop()
+        self._saving_map = True
+        self._mapping_pending = False
+        self.save_btn.config(state="disabled", bg=TILE, fg=MUTED)
+        self.map_status_var.set("Stopping robot and saving map...")
+        self.map_status_label.config(fg=WARN)
+        self.link.send("save_map")
+        self._grab_focus()
+
+    def _update_mode_ui(self, n: int) -> None:
+        self.robot_mode = n
+        name = _MODES.get(n, "unknown")
+        self.info_mode.set(f"{name} (model:{n})")
+        if n == 2:
+            self._mapping_pending = False
+            self._saving_map = False
+            self.map_btn.config(state="disabled", bg=TILE, fg=MUTED)
+            self.save_btn.config(state="normal", bg="#16a34a", fg="white")
+            self.map_status_var.set(
+                "Mapping mode active: drive around to map the area, then click SAVE MAP."
+            )
+            self.map_status_label.config(fg=ACCENT)
+        elif n == 1:
+            saved = self._saving_map
+            self._saving_map = False
+            self._mapping_pending = False
+            self.map_btn.config(state="normal", bg="#2563eb", fg="white")
+            self.save_btn.config(state="disabled", bg=TILE, fg=MUTED)
+            if saved:
+                self.map_status_var.set("Map saved. Robot is back in navigation mode.")
+                self.map_status_label.config(fg=ACCENT)
+            else:
+                self.map_status_var.set(
+                    "Navigation mode. Click START MAPPING to map the area."
+                )
+                self.map_status_label.config(fg=MUTED)
+        else:
+            self.map_status_var.set(f"Robot mode: {name} (model:{n})")
+            self.map_status_label.config(fg=INFO)
+
+    def _refresh_visuals(self, cmd: str) -> None:
+        moving = cmd != "move[0,0]"
+        active = "#22c55e"
+        idle = TILE
+
+        self.up_tile.config(bg=(active if "Up" in self.pressed else idle),
+                            fg=("#052e16" if "Up" in self.pressed else TEXT))
+        self.down_tile.config(bg=(active if "Down" in self.pressed else idle),
+                              fg=("#052e16" if "Down" in self.pressed else TEXT))
+        self.left_tile.config(bg=(INFO if "Left" in self.pressed else idle),
+                              fg=("#082f49" if "Left" in self.pressed else TEXT))
+        self.right_tile.config(bg=(INFO if "Right" in self.pressed else idle),
+                               fg=("#082f49" if "Right" in self.pressed else TEXT))
+
+        if self.obstacle_blocked and not moving:
+            state, state_fg = "BLOCKED", DANGER
+        elif moving:
+            state, state_fg = "MOVING", ACCENT
+        else:
+            state, state_fg = "IDLE", MUTED
+        self.state_tile.config(text=state, fg=state_fg)
+        if moving:
+            self.cmd_label.config(
+                text=f"command: {cmd}  ({self.rate_hz:g} Hz continuous)", fg=ACCENT
+            )
+        elif self.obstacle_blocked:
+            self.cmd_label.config(
+                text=f"command: move[0,0]  (obstacle < {self.obstacle_distance:.2f} m)",
+                fg=DANGER,
+            )
+        else:
+            self.cmd_label.config(text="command: move[0,0] (idle)", fg=INFO)
+
+    # ------------------------------------------------------------------ #
+    # Telemetry polling
+    # ------------------------------------------------------------------ #
+    def _poll(self) -> None:
+        try:
+            while True:
+                kind, text = self.link.queue.get_nowait()
+                if kind == "error":
+                    self.conn_label.config(text=f"DISCONNECTED: {text}", fg=DANGER)
+                    continue
+                self._handle_frame(text)
+        except queue.Empty:
+            pass
+        if self.lidar_distance is not None:
+            stale = time.time() - self.lidar_last_time > self.lidar_stale_s
+            if stale != self._lidar_stale_flag:
+                self._lidar_stale_flag = stale
+                self._update_lidar_ui()
+        self._poll_job = self.root.after(50, self._poll)
+
+    def _handle_frame(self, text: str) -> None:
+        m = _POSE_RE.match(text)
+        if m:
+            x, y, heading = (float(g) for g in m.groups())
+            self.pose_x.set(f"{x:.2f}")
+            self.pose_y.set(f"{y:.2f}")
+            self.pose_h.set(f"{heading:.2f}")
+            self.pose_deg.set(
+                f"orientation {heading * 180.0 / 3.141592653589793:.1f} deg"
+            )
+            return
+        if text.startswith("sys:boot:"):
+            self.info_host.set(text[len("sys:boot:"):])
+            return
+        ml = _LASER_RE.match(text)
+        if ml:
+            try:
+                self.lidar_distance = float(ml.group(1))
+            except ValueError:
+                return
+            self.lidar_last_time = time.time()
+            self._lidar_stale_flag = False
+            blocked = self._obstacle_in_front()
+            if blocked:
+                # If we are currently driving forward, cut forward motion now.
+                lin, ang = self._target_velocity()
+                if lin > 0:
+                    self.obstacle_blocked = True
+                    self._apply_motion()
+            else:
+                was_blocked = self.obstacle_blocked
+                self.obstacle_blocked = False
+                if was_blocked and self.pressed:
+                    lin, ang = self._target_velocity()
+                    if lin > 0:
+                        self._apply_motion()  # obstacle cleared: resume immediately
+            self._update_lidar_ui()
+            if self.pressed:
+                self._refresh_visuals(self.last_move_cmd)
+            return
+        mm = _MODEL_RE.match(text)
+        if mm:
+            self._update_mode_ui(int(mm.group(1)))
+            return
+        mi = _IP_RE.match(text)
+        if mi:
+            self.info_ip.set(f"{mi.group(1)} @ {mi.group(2)}")
+            return
+        if text.startswith("current_map["):
+            return
+        if text.startswith("battery_info{"):
+            self.tel_battery.set(decode_payload(text)["display"])
+            return
+        if text.startswith("wheel_status{"):
+            self.tel_wheel.set(decode_payload(text)["display"])
+            return
+        if text.startswith("current_info{"):
+            self.tel_current.set(decode_payload(text)["display"])
+            return
+        if text.startswith("check_sensors{"):
+            self.tel_sensors.set(decode_payload(text)["display"])
+            return
+        if text.startswith("core_data{"):
+            self.tel_core.set(decode_payload(text)["display"])
+            return
+        if text.startswith("fitness_score:"):
+            self.tel_fitness.set(text.split(":", 1)[1])
+            return
+        if text.startswith("base_data"):
+            return
+        if text.startswith("hfls_version"):
+            return
+        # Anything unexpected: show it in the small status line.
+        self.info_reply.set(f"reply: {text[:60]}")
+
+    def _heartbeat(self) -> None:
+        if not self.dry_run:
+            self.link.send("keep_connect")
+        self._heartbeat_job = self.root.after(5000, self._heartbeat)
+
+    # ------------------------------------------------------------------ #
+    # Lifecycle
+    # ------------------------------------------------------------------ #
+    def on_close(self) -> None:
+        try:
+            self.pressed.clear()
+            try:
+                self._send_stop()
+            except Exception:
+                pass
+            if not self.dry_run:
+                try:
+                    if self.lidar_enabled:
+                        self.link.send("switch_lidar[off]")
+                except Exception:
+                    pass
+                try:
+                    self.link.send("nav:get_pose[off]")
+                except Exception:
+                    pass
+        finally:
+            try:
+                self.root.after_cancel(self._poll_job)
+            except Exception:
+                pass
+            try:
+                self.root.after_cancel(self._heartbeat_job)
+            except Exception:
+                pass
+            try:
+                self.root.after_cancel(self._motion_job)
+            except Exception:
+                pass
+            self.link.close()
+            try:
+                self.root.destroy()
+            except tk.TclError:
+                pass
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="REEMAN arrow-key desktop remote controller")
+    ap.add_argument("--port", help="serial port (default: auto-detect, falls back to COM16)")
+    ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--speed", type=int, default=35, help="initial drive/turn speed 1-100 (default 35)")
+    ap.add_argument("--rate", type=float, default=10.0,
+                    help="continuous command rate in Hz while a key is held (default 10)")
+    ap.add_argument("--obstacle-distance", type=float, default=0.5,
+                    help="stop forward motion when lidar front distance is below this many meters (default 0.5)")
+    ap.add_argument("--no-lidar", action="store_true",
+                    help="do not enable the lidar obstacle-stop report")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="run UI without opening the serial port (no robot movement)")
+    args = ap.parse_args()
+
+    try:
+        app = RemoteApp(port=args.port, baud=args.baud, speed=args.speed,
+                        rate_hz=args.rate, obstacle_distance=args.obstacle_distance,
+                        no_lidar=args.no_lidar, dry_run=args.dry_run)
+    except Exception as exc:
+        print(f"Could not open serial port: {exc}", file=sys.stderr)
+        return 1
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

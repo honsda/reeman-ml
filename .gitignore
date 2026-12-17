@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*.log
+
+# Local third-party SDK extract and its text dump
+sdk/
+sdk_text/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

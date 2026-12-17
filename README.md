@@ -123,7 +123,8 @@ python reeman_remote.py --speed 25       # start slower
 python reeman_remote.py --rate 10        # continuous command rate in Hz (default 10)
 python reeman_remote.py --obstacle-distance 0.8   # lidar stop distance in meters (default 0.8)
 python reeman_remote.py --no-lidar       # disable lidar obstacle stop
-python reeman_remote.py --host 10.7.101.254   # robot IP for the map viewer
+python reeman_remote.py --host 10.7.101.254   # robot IP for the map viewer / navigation
+python reeman_remote.py --robot-radius 0.25   # clearance radius for A* planning in meters (default 0.25)
 python reeman_remote.py --dry-run        # preview UI without serial/robot movement
 ```
 
@@ -146,6 +147,7 @@ Controls:
 - **+ / -**: adjust speed 1-100 (default 35)
 - **T**: invert left/right turn direction if the robot turns the opposite way
 - **START MAPPING / SAVE MAP** buttons: switch to mapping mode and save the map
+- **VIEW MAP / LIVE LIDAR / NAVIGATION (A\*)** buttons: open the map viewer, live lidar view, or the navigation window
 - **Esc**: stop and quit
 
 ### Lidar obstacle stop
@@ -182,6 +184,70 @@ motion once the path is clear again. Lidar reporting is switched off
   after **SAVE MAP** finishes, and **Refresh** reloads the latest map while mapping.
   The robot IP defaults to `10.7.101.254` (or the IP reported by `ip:request`),
   override with `--host`.
+
+### Navigation mode (A* waypoints on a saved map)
+**NAVIGATION (A\*)** opens a window where you pick one of the saved map PNGs in
+`./maps` (maps downloaded by **SAVE MAP** / **VIEW MAP**), place ordered
+waypoint nodes on it, and let the robot drive the route while avoiding obstacles.
+Planning lives in `reeman_nav.py` (`NavMap`).
+
+1. **Select the map.** The dropdown lists local `./maps/*.png` files. The status
+   line shows the robot's current map (`GET /reeman/current_map`) and whether the
+   selected map matches it. Start navigation only on the robot's current map.
+2. **Calibrate the map** (once per map; saved to `./maps/<map>.calib.json`).
+   - **Auto-calibrate**: needs the real robot on the selected (current) map. It
+     fetches `/reeman/pose` and `/reeman/laser`, then fits `resolution` (m/px),
+     `origin_x` and `origin_y(top)` (world y at the image's top row) so the laser
+     scan lines up with the dark wall pixels. Blue dots are the live scan; red
+     dots are scan points closer than `--obstacle-distance`. Check that the dots
+     sit on the walls.
+   - **Manual calibration**: enter `res(m/px)`, `origin_x`, `origin_y(top)` and
+     click **Apply calib**. Pixel/world mapping:
+     `px = (x - origin_x) / res`, `py = (origin_y - y) / res`.
+   - Automatic fitting assumes the map is axis-aligned with the robot's world
+     frame (x right, y up / image rows flipped). If the laser overlay doesn't
+     line up, use manual calibration.
+3. **Place nodes.** Left-click on light/free map pixels to append waypoint nodes
+   (clicks snap to the nearest free pixel); right-click removes the nearest node;
+   **Undo node** / **Clear nodes** edit the list. Zoom with **Zoom -/+** and
+   **Fit**.
+4. **Plan (A\*)** previews the route (yellow) from the robot's pose through the
+   nodes without moving the robot. **START NAVIGATION** drives it; **STOP** (or
+   Space, Esc/close, or pressing a manual arrow key) cancels immediately and sends
+   `move[0,0]`. After a manual-takeover press, press the arrow key again to drive.
+5. **While driving**, the window shows the pose, active node (lime outline), the
+   current A* leg, live scan dots and any temporary obstacles (orange circles).
+
+**How it plans and drives:**
+- Map pixels with brightness > 200 are free space; walls and teal unknown area are
+  blocked. A* runs on the 8-connected grid with diagonal corner cutting
+  prevented, obstacles/walls inflated by the robot radius (`--robot-radius`,
+  default 0.25 m), and the raw cell path is string-pulled/smoothed into short
+  straight segments. Multi-node routes are visited in order; each leg is
+  replanned from the current pose and a node counts as reached within 0.15 m.
+- Driving stays on the USB serial link: the follower picks a point 0.35 m ahead
+  along the path and sends discrete `move[0,±deg]` turns (max 12° per step, pivot
+  when heading error exceeds 10°) and `move[step_mm,0]` straight steps
+  (40-120 mm), waiting on `move:done` or an expected duration. It never sends a
+  combined linear+angular command. Pose comes from fresh serial
+  `nav:time_pose` when available, otherwise from HTTP `/reeman/pose` polling.
+- **Obstacle avoidance**: lidar is enabled as in manual mode. Before each forward
+  step, if the serial lidar front distance is below `--obstacle-distance`, the
+  robot stops, records the obstacle as a temporary disc on the map, and replans
+  A* around it (up to 8 replans per leg; it stops if no alternate path exists).
+  Turning in place is allowed while replanning. If lidar data goes stale, forward
+  motion is held at stop and navigation aborts after 3 s; a 10 s stall watchdog
+  also stops the robot if the pose does not change while commanded. Navigation
+  refuses to start in mapping mode or without fresh lidar.
+
+**Limitations / safety:** this is local, map-based planning only. It does not
+rotate the map, and the automatic calibration only tries the standard axis
+alignment. Partial maps can contain disconnected free regions (you'll see "No
+A* path"). The temporary obstacle is a conservative disc placed in front of the
+robot from the lidar distance and is kept for the current leg. Calibrate carefully
+and verify the laser overlay before driving; keep the robot in view and be ready
+to press **STOP** / Space. `--dry-run` can open the navigation window and plan on
+a manually calibrated map, but cannot auto-calibrate or read real lidar.
 
 The window shows pose (streamed at 4 Hz via `nav:get_pose[on]`), hostname, mode,
 network, lidar front distance, battery, wheel status, current info, sensors, and

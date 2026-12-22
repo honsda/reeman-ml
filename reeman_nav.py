@@ -30,6 +30,7 @@ from PIL import Image
 
 FREE_THRESHOLD = 200.0
 DARK_THRESHOLD = 110.0
+TEAL_RGB = np.array([135.0, 204.0, 207.0], dtype=np.float32)
 INF = float("inf")
 
 
@@ -52,6 +53,11 @@ class NavMap:
         # Everything that is not clearly free (walls, anti-aliased edges, teal
         # unknown area) is treated as blocked for planning.
         self.obstacle = ~self.free
+        # Split non-free pixels into unexplored/unknown (teal) and walls/edges
+        # so the studio can find exploration frontiers and report coverage.
+        color_dist = np.linalg.norm(rgb - TEAL_RGB, axis=2)
+        self.unknown = (~self.free) & (color_dist < 60.0)
+        self.wall = (~self.free) & ~self.unknown
         self.h, self.w = self.free.shape
 
         self.resolution: Optional[float] = None
@@ -373,6 +379,138 @@ class NavMap:
     def _free_at(self, px: float, py: float) -> bool:
         c, r = int(round(px)), int(round(py))
         return 0 <= r < self.h and 0 <= c < self.w and bool(self.free[r, c])
+
+    # ------------------------------------------------------------------ #
+    # Coverage / frontiers (for SLAM Studio exploration)
+    # ------------------------------------------------------------------ #
+    def coverage(self) -> dict:
+        """Return map coverage statistics (percent of all image pixels)."""
+        total = max(1, self.h * self.w)
+        free = int(self.free.sum())
+        unknown = int(self.unknown.sum())
+        wall = total - free - unknown
+        return {
+            "free_cells": free,
+            "unknown_cells": unknown,
+            "wall_cells": wall,
+            "total_cells": total,
+            "free_pct": 100.0 * free / total,
+            "unknown_pct": 100.0 * unknown / total,
+            "wall_pct": 100.0 * wall / total,
+        }
+
+    @staticmethod
+    def _dilate8(mask: np.ndarray, iterations: int = 1) -> np.ndarray:
+        out = mask.copy()
+        for _ in range(max(0, int(iterations))):
+            p = np.pad(out, 1, mode="constant", constant_values=False)
+            out = (
+                p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1]
+                | p[1:-1, :-2] | p[1:-1, 2:]
+                | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
+            )
+        return out
+
+    def frontier_mask(self) -> np.ndarray:
+        """Free cells touching unexplored (teal) space."""
+        return self.free & self._dilate8(self.unknown, 1)
+
+    def frontier_clusters(self, radius_m: float = 0.25,
+                          min_cells: int = 4,
+                          max_clusters: int = 60) -> list[dict]:
+        """Find frontier clusters and a safe free goal cell for each.
+
+        Each returned dict has pixel goal ``px, py`` (in inflated-safe free
+        space near the frontier), ``size`` (frontier cells in the cluster) and
+        ``centroid`` (pixel centroid of the frontier cells).
+        """
+        if not self.calibrated:
+            raise RuntimeError("map is not calibrated")
+        fm = self.frontier_mask()
+        h, w = fm.shape
+        visited = np.zeros_like(fm, dtype=bool)
+        clusters: list[list[tuple[int, int]]] = []
+        stack: list[tuple[int, int]] = []
+        for r, c in zip(*np.where(fm)):
+            r, c = int(r), int(c)
+            if visited[r, c]:
+                continue
+            visited[r, c] = True
+            stack.append((r, c))
+            cells: list[tuple[int, int]] = []
+            while stack:
+                rr, cc = stack.pop()
+                cells.append((cc, rr))
+                for dr in (-1, 0, 1):
+                    nr = rr + dr
+                    if nr < 0 or nr >= h:
+                        continue
+                    for dc in (-1, 0, 1):
+                        nc = cc + dc
+                        if (dc == 0 and dr == 0) or nc < 0 or nc >= w:
+                            continue
+                        if fm[nr, nc] and not visited[nr, nc]:
+                            visited[nr, nc] = True
+                            stack.append((nr, nc))
+            if len(cells) >= min_cells:
+                clusters.append(cells)
+        clusters.sort(key=len, reverse=True)
+        clusters = clusters[:max_clusters]
+        blocked = self.inflate(radius_m)
+        goals: list[dict] = []
+        for cells in clusters:
+            xs = [p[0] for p in cells]
+            ys = [p[1] for p in cells]
+            cx = sum(xs) / len(xs)
+            cy = sum(ys) / len(ys)
+            near = self._nearest_free(
+                blocked, int(round(cx)), int(round(cy)), max_radius=80
+            )
+            if near is None:
+                continue
+            gx, gy = near
+            goals.append({
+                "px": float(gx), "py": float(gy), "size": len(cells),
+                "centroid": (cx, cy),
+            })
+        return goals
+
+    def frontier_goal(self, pose_xy: tuple[float, float],
+                      radius_m: float = 0.25,
+                      min_cells: int = 4,
+                      max_clusters: int = 60,
+                      avoid: Optional[list[tuple[float, float]]] = None,
+                      avoid_dist: float = 0.45) -> Optional[dict]:
+        """Pick the nearest reachable frontier goal from ``pose_xy``.
+
+        ``avoid`` is a list of world points (recently tried goals) to skip
+        when they are within ``avoid_dist`` metres. Returns the goal dict with
+        world coordinates added (``wx, wy``) and ``path`` (A* path), or None.
+        """
+        if not self.calibrated:
+            raise RuntimeError("map is not calibrated")
+        clusters = self.frontier_clusters(radius_m, min_cells, max_clusters)
+        if not clusters:
+            return None
+        px_pose, py_pose = self.world_to_pixel(*pose_xy)
+        clusters.sort(key=lambda g: (g["px"] - px_pose) ** 2
+                      + (g["py"] - py_pose) ** 2)
+        avoid = avoid or []
+        for g in clusters:
+            wx, wy = self.pixel_to_world(g["px"], g["py"])
+            if any(math.hypot(wx - ax, wy - ay) < avoid_dist
+                   for ax, ay in avoid):
+                continue
+            if math.hypot(wx - pose_xy[0], wy - pose_xy[1]) < 0.25:
+                continue
+            path = self.plan(pose_xy, (wx, wy), radius_m)
+            if path is None:
+                continue
+            g = dict(g)
+            g["wx"], g["wy"] = wx, wy
+            g["path"] = path
+            return g
+        return None
 
     # ------------------------------------------------------------------ #
     # Auto-calibration from live robot pose + laser scan

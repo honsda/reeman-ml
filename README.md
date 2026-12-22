@@ -254,3 +254,141 @@ network, lidar front distance, battery, wheel status, current info, sensors, and
 fitness score. Losing window focus while keys are held automatically sends
 `move[0,0]`, and closing the window stops the robot and restores
 `nav:get_pose[off]` and `switch_lidar[off]`.
+
+## REEMAN SLAM Studio (`reeman_slam_studio.py`)
+
+A complete PySide6 + pyqtgraph desktop application built on top of the robot's
+**onboard SLAM** (no independent SLAM backend). It combines the map viewer,
+localization health monitor, map management, relocalization, manual mapping,
+autonomous frontier exploration, and waypoint navigation in one window.
+
+Install the Python requirements once:
+
+```powershell
+pip install -r requirement_slam.txt
+```
+
+Run:
+
+```powershell
+python reeman_slam_studio.py                    # auto-connect HTTP + serial
+python reeman_slam_studio.py --no-serial        # HTTP only (read-only live view)
+python reeman_slam_studio.py --no-connect       # start offline, connect from Robot tab
+python reeman_slam_studio.py --port COM16       # force serial port (default: auto)
+python reeman_slam_studio.py --host 10.7.101.254
+python reeman_slam_studio.py --speed 25 --obstacle-distance 0.8 --robot-radius 0.25
+```
+
+The serial port is auto-detected (`robot_monitor.auto_port()`; currently the ATEN
+USB-serial bridge can enumerate as COM16 or COM9). Only one program may hold the
+serial port at a time, so close `reeman_remote.py` / `robot_monitor.py` before
+connecting. HTTP is used for sensors/maps (`/reeman/pose`, `/reeman/laser`,
+`/reeman/speed`, `/reeman/base_encode`, `/reeman/current_map`,
+`/reeman/map_list`), map operations, calibration data, and relocalization; **all
+motion and mapping-mode commands are serial-only**.
+
+### Layout
+
+- **Map view (right)**: onboard SLAM map PNG rendered in calibrated world metres
+  (white = free, teal = unknown, dark = wall), live world-frame LiDAR points (cyan),
+  robot dot + heading (green), observed trajectory (green line), A* path (magenta),
+  frontiers (orange rings), waypoints + names (yellow), current goal (red square).
+  Toolbar: **Fit map**, **Center on robot**, **Follow robot**, **Show frontiers**
+  toggle, **Export view PNG**, live cursor readout.
+- **Robot** tab: HTTP host connect/disconnect, serial port connect/disconnect, live
+  pose/laser/speed/battery/current-map details, and a **Localization health** panel
+  (HTTP/serial link, pose freshness, laser freshness, loaded map vs robot current
+  map, robot pose in free space, laser-to-wall scan alignment, pose jump detection,
+  E-stop switch `emergencyButton`, battery, serial front lidar). The top pill shows
+  overall localization status.
+- **Maps** tab: robot map list (refresh, download current, download selected, apply
+  to robot, rename alias, move to trash, import local PNG), local `maps/` list
+  (load/reload), calibration fields (resolution, origin_x, origin_y), manual apply,
+  live **Auto-calibrate** (background pose+laser fit, saved as `<map>.calib.json`),
+  and map coverage statistics.
+- **Drive / Map** tab: **START MAPPING** (`model:mapping`), **SAVE MAP** (stop +
+  serial `save_map`, returns to navigation and downloads the new map), teleop
+  buttons + arrow keys with speed slider, LiDAR obstacle stopping toggle/red banner
+  (stop distance), invert-turn, and STOP. Manual motion streams `move[<speed>,0]`
+  / `move[0,<speed>]` at 10 Hz and stops immediately on key release. Forward is
+  blocked below the obstacle distance and whenever LiDAR data is missing/stale;
+  reverse and turn remain available.
+- **Navigate** tab: click-to-add world-coordinate waypoints (snapped to free map
+  cells), rename/undo/remove/clear, persistent per-map routes
+  (`maps/<mapstem>.routes.json` with `{"active": [...], "routes": {...}}`), robot
+  radius + lookahead, **Plan preview** (A* path shown in magenta), **Start
+  navigation**, **Stop task**.
+- **Explore** tab: autonomous frontier exploration of the robot's onboard map.
+  Requires the robot to be in **mapping mode**; parameters: min frontier cluster
+  cells, live map refresh period, time limit, max goals, auto SAVE MAP on finish.
+  The app periodically downloads the live exported current map, refreshes the
+  overlay without resetting your zoom, finds free/unknown frontier clusters,
+  plans A* paths, and drives the robot over serial. Unreachable/blocked frontiers
+  are blacklisted; finishes when no reachable frontiers remain or limits are hit.
+- **Relocalize** tab: set x/y/heading (or copy current pose / pick x/y on map) and
+  call **Relocalize absolute** (`/cmd/reloc_absolute`) or **Relocalize pose**
+  (`/cmd/reloc_pose`), with a stationary-robot check and confirmation warning.
+  Relocalization is refused in mapping mode or while a task is active.
+
+### Safety rules enforced in the app
+
+- Motion is always serial and single-axis: `move[distance,0]` or `move[0,angle]`;
+  `move[0,0]` stops. `_robot_move` refuses combined or malformed commands.
+- **STOP** button and **Space** / **Esc** always cancel navigation/exploration
+  and send `move[0,0]`; switching tabs, losing window focus, or closing clears held
+  keys and stops. Closing also sends `switch_lidar[off]` / `nav:get_pose[off]`.
+- Autonomous start preflight requires: serial + HTTP online, known robot mode
+  (navigation `model:1` for waypoints, mapping `model:2` for exploration), a
+  calibrated loaded map matching the robot's current map, fresh pose, fresh serial
+  front-lidar, LiDAR obstacle stopping enabled, E-stop released, battery > 15%,
+  and an explicit operator confirmation. No motion starts without it.
+- The follower never combines linear+angular motion, holds stop without fresh
+  lidar (aborts after 3 s), stops/replans A* around obstacles below the stop
+  distance (max 8 replans per leg), and aborts if the pose does not change for
+  10 s while commanded (stall watchdog).
+- Save Map requires mapping mode; auto-calibration/relocalization and map
+  operations are disabled while a task is active.
+
+### Typical workflows
+
+**Create/update a map manually**
+
+1. Connect HTTP + serial, confirm localization health and E-stop released.
+2. **Drive / Map** → **START MAPPING** (robot switches to `model:2`).
+3. Drive with arrow keys/buttons (LiDAR stopping active) or use **Explore** for
+   autonomous frontier mapping.
+4. **SAVE MAP**. The app stops the robot, sends `save_map`, waits for the robot to
+   return to navigation mode, then downloads and loads the saved map.
+5. **Maps** → **Auto-calibrate (live)** if the map is not calibrated yet; verify
+   laser dots line up with walls and health shows GOOD alignment.
+
+**Waypoint navigation**
+
+1. Load/calibrate a map that matches the robot's current map.
+2. **Navigate** → enable **Add at map click**, click free-space goals to build the
+   active waypoint list; save/load named routes as needed.
+3. **Plan preview** to inspect the A* path, then **Start navigation** and confirm.
+   Press **STOP**/**Space** at any time.
+
+**Autonomous exploration**
+
+1. Load/calibrate the current map, ensure HTTP + serial are online and health is OK.
+2. **Drive / Map** → **START MAPPING**.
+3. **Explore** → set limits/refresh and click **Start exploration**; confirm.
+4. Watch the live map refresh, lidar overlay, and frontier goals. On finish (or
+   **Stop & Save Map**) the map is saved on the robot and downloaded when auto-save
+   is enabled.
+
+### Notes / limitations
+
+- Onboard mapping map images are axis-aligned; auto-calibration only fits the
+  standard orientation (same as `reeman_remote.py`). Check **Pose in map** and
+  **Scan alignment** before trusting a map; the live map may place the current pose
+  in an unknown/teal cell if the robot was mapping an unmapped area — recalibrate
+  or update the map before autonomous driving.
+- Frontier exploration assumes `/reeman/current_map` + `/download/export_map`
+  reflect the map being built in mapping mode; test supervised before long runs.
+- `/reeman/laser` only provides world-frame points and there is no wheel odometry
+  over HTTP. Local windows only; `reeman_slam_studio.py` runs on Windows Python
+  with the dependencies in `requirement_slam.txt`.
+

@@ -1313,6 +1313,12 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
         if port:
             self.port_combo.setCurrentText(str(port))
 
+        # Application-level key filter: arrow keys must work no matter which
+        # Drive / Map control (slider, spin box, scroll area, button) has focus.
+        self._app = QtWidgets.QApplication.instance()
+        if self._app is not None:
+            self._app.installEventFilter(self)
+
         # ---- timers ---- #
         self._events_timer = QtCore.QTimer(self)
         self._events_timer.timeout.connect(self._drain_events)
@@ -5099,55 +5105,100 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
     }
 
     def _typing_in_widget(self) -> bool:
-        fw = QtWidgets.QApplication.focusWidget()
-        return isinstance(
-            fw,
-            (
-                QtWidgets.QLineEdit,
-                QtWidgets.QAbstractSpinBox,
-                QtWidgets.QComboBox,
-                QtWidgets.QPlainTextEdit,
-                QtWidgets.QTextEdit,
-            ),
-        )
+        """True when keyboard input belongs to a real text field.
 
-    def keyPressEvent(self, event) -> None:
+        Spin boxes are excluded on purpose: on the Drive / Map tab the only
+        spin box is the obstacle distance control, and arrow keys must keep
+        driving the robot even if that control still has focus.
+        """
+        fw = QtWidgets.QApplication.focusWidget()
+        if fw is None:
+            return False
+        if isinstance(fw, (QtWidgets.QPlainTextEdit, QtWidgets.QTextEdit)):
+            return True
+        if isinstance(fw, QtWidgets.QComboBox):
+            return bool(fw.isEditable())
+        if isinstance(fw, QtWidgets.QLineEdit):
+            parent = fw.parent()
+            while parent is not None:
+                if isinstance(parent, QtWidgets.QAbstractSpinBox):
+                    return False
+                parent = parent.parent()
+            return True
+        return False
+
+    def _drive_tab_active(self) -> bool:
+        return (hasattr(self, "tabs")
+                and self.tabs.currentIndex() == self._drive_tab_index)
+
+    def _handle_key_press(self, event) -> bool:
         key = event.key()
+        repeat = event.isAutoRepeat()
         if key in (QtCore.Qt.Key.Key_Space, QtCore.Qt.Key.Key_Escape):
+            if repeat or self._typing_in_widget():
+                return False
             self.emergency_stop()
             event.accept()
-            return
+            return True
         if key in self.KEY_TO_MOTION:
-            if self._typing_in_widget():
-                super().keyPressEvent(event)
-                return
-            if (hasattr(self, "tabs")
-                    and self.tabs.currentIndex() == self._drive_tab_index):
-                name = self.KEY_TO_MOTION[key]
-                if name not in self.pressed:
-                    self._tele_button_press(name)
-                event.accept()
-                return
-            super().keyPressEvent(event)
-            return
+            if not self._drive_tab_active() or self._typing_in_widget():
+                return False
+            name = self.KEY_TO_MOTION[key]
+            if not repeat and name not in self.pressed:
+                self._tele_button_press(name)
+            event.accept()
+            return True
         if key == QtCore.Qt.Key.Key_T:
-            if not event.isAutoRepeat() and not self._typing_in_widget():
-                if hasattr(self, "chk_invert_turn"):
-                    self.chk_invert_turn.setChecked(not self.invert_turn)
-                event.accept()
-                return
-        super().keyPressEvent(event)
+            if repeat or self._typing_in_widget():
+                return False
+            if hasattr(self, "chk_invert_turn"):
+                self.chk_invert_turn.setChecked(not self.invert_turn)
+            event.accept()
+            return True
+        return False
 
-    def keyReleaseEvent(self, event) -> None:
-        if event.isAutoRepeat():
-            return
-        name = self.KEY_TO_MOTION.get(event.key())
-        if name is not None:
+    def _handle_key_release(self, event) -> bool:
+        if event.key() in self.KEY_TO_MOTION:
+            if event.isAutoRepeat():
+                event.accept()
+                return True
+            name = self.KEY_TO_MOTION[event.key()]
             if name in self.pressed:
                 self.pressed.discard(name)
                 if not self._active:
                     self._manual_apply()
             event.accept()
+            return True
+        return False
+
+    def eventFilter(self, obj, event) -> bool:
+        """Route keys pressed in any child widget to the teleop handlers.
+
+        Without this, Qt gives arrow keys to whichever Drive / Map control has
+        focus (slider changes speed, scroll area scrolls, buttons move focus)
+        and they never reach the robot teleop handlers.
+        """
+        try:
+            et = event.type()
+            if et in (QtCore.QEvent.Type.KeyPress, QtCore.QEvent.Type.KeyRelease):
+                if isinstance(obj, QtWidgets.QWidget) and obj.window() is self:
+                    if et == QtCore.QEvent.Type.KeyPress:
+                        if self._handle_key_press(event):
+                            return True
+                    else:
+                        if self._handle_key_release(event):
+                            return True
+        except Exception:
+            pass
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event) -> None:
+        if self._handle_key_press(event):
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:
+        if self._handle_key_release(event):
             return
         super().keyReleaseEvent(event)
 
@@ -5217,6 +5268,13 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
             pass
         try:
             self._clear_wp_labels()
+        except Exception:
+            pass
+        try:
+            app = getattr(self, "_app", None)
+            if app is not None:
+                app.removeEventFilter(self)
+                self._app = None
         except Exception:
             pass
         event.accept()

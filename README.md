@@ -312,7 +312,9 @@ motion and mapping-mode commands are serial-only**.
   (stop distance), invert-turn, and STOP. Manual motion streams `move[<speed>,0]`
   / `move[0,<speed>]` at 10 Hz and stops immediately on key release. Forward is
   blocked below the obstacle distance and whenever LiDAR data is missing/stale;
-  reverse and turn remain available.
+  reverse and turn remain available. Arrow keys are captured at application
+  level, so they still drive when a slider, spin box, scroll area or button on
+  the Drive / Map tab has keyboard focus (text fields are left alone).
 - **Navigate** tab: click-to-add world-coordinate waypoints (snapped to free map
   cells), rename/undo/remove/clear, persistent per-map routes
   (`maps/<mapstem>.routes.json` with `{"active": [...], "routes": {...}}`), robot

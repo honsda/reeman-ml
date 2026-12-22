@@ -64,6 +64,7 @@ class NavMap:
         self.origin_x: Optional[float] = None
         self.origin_y: Optional[float] = None  # world y at image row 0 (top)
         self._inflated_cache: dict[int, np.ndarray] = {}
+        self._free_interior_cache: Optional[np.ndarray] = None
         self._calib_path = os.path.splitext(path)[0] + ".calib.json"
         self.load_calibration()
 
@@ -202,6 +203,63 @@ class NavMap:
                        c0 - (c - r_px):c1 - (c - r_px)]
             mask[r0:r1, c0:c1] |= sub
         return mask
+
+    def unmapped_scan_points(self, points_world, near_xy=None,
+                             max_range: float = 3.5
+                             ) -> list[tuple[float, float]]:
+        """Return live scan points that look like obstacles inside free space.
+
+        Returns scan points that fall inside the interior of the mapped free
+        area. Points on or immediately next to mapped walls / unknown borders
+        are ignored because those are already represented by the occupancy
+        grid. This lets the planner bend around obstacles that are currently
+        seen by LiDAR even before they have been added to the saved map.
+        """
+        if not self.calibrated or points_world is None:
+            return []
+        try:
+            pts = np.asarray(points_world, dtype=np.float64)
+        except Exception:
+            return []
+        if pts.ndim != 2 or pts.shape[0] == 0 or pts.shape[1] < 2:
+            return []
+        pts = pts[:, :2]
+        pts = pts[np.isfinite(pts).all(axis=1)]
+        if len(pts) == 0:
+            return []
+        if near_xy is not None:
+            nx, ny = float(near_xy[0]), float(near_xy[1])
+            dist = np.hypot(pts[:, 0] - nx, pts[:, 1] - ny)
+            pts = pts[dist <= float(max_range)]
+            if len(pts) == 0:
+                return []
+        cols = np.rint((pts[:, 0] - self.origin_x) / self.resolution).astype(int)
+        rows = np.rint((self.origin_y - pts[:, 1]) / self.resolution).astype(int)
+        valid = ((cols >= 0) & (cols < self.w)
+                 & (rows >= 0) & (rows < self.h))
+        if not valid.any():
+            return []
+        pts = pts[valid]
+        cols = cols[valid]
+        rows = rows[valid]
+        if self._free_interior_cache is None:
+            self._free_interior_cache = _erode(self.free)
+        interior = self._free_interior_cache[rows, cols]
+        pts = pts[interior]
+        cols = cols[interior]
+        rows = rows[interior]
+        if len(pts) == 0:
+            return []
+        # Keep one point per map cell to avoid dense duplicate discs.
+        seen: set[tuple[int, int]] = set()
+        out: list[tuple[float, float]] = []
+        for p, c, r in zip(pts, cols, rows):
+            key = (int(c), int(r))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((float(p[0]), float(p[1])))
+        return out
 
     # ------------------------------------------------------------------ #
     # A* path planning

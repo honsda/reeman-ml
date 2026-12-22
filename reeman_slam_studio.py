@@ -106,7 +106,7 @@ DEFAULT_LOOKAHEAD = 0.35
 # commands. It therefore does not need to be perfectly aligned before taking a
 # forward step - a moderate cone is enough, and the pure-pursuit lookahead plus
 # A* replanning keeps it on the corridor.
-DEFAULT_HEADING_TOLERANCE_DEG = 30.0
+DEFAULT_HEADING_TOLERANCE_DEG = 35.0
 DEFAULT_MIN_FRONTIER_CELLS = 6
 DEFAULT_MAP_REFRESH_S = 2.0
 DEFAULT_EXPLORE_MINUTES = 5.0
@@ -581,7 +581,7 @@ class Navigator:
     """
 
     def __init__(self, *, send_move, send_stop, get_pose, get_lidar, get_map,
-                 set_status, set_path, on_state_change):
+                 set_status, set_path, on_state_change, get_scan=None):
         self.send_move = send_move
         self.send_stop = send_stop
         self.get_pose = get_pose
@@ -590,6 +590,7 @@ class Navigator:
         self.set_status = set_status
         self.set_path = set_path
         self.on_state_change = on_state_change
+        self.get_scan = get_scan
 
         self.active = False
         self.mode: Optional[str] = None
@@ -634,6 +635,8 @@ class Navigator:
         self.move_done_ts = 0.0
         self.replans = 0
         self.temp_obs: list[tuple[float, float]] = []
+        self._replan_origin: Optional[tuple[float, float]] = None
+        self._avoid_start_pose: Optional[tuple[float, float]] = None
         self.lidar_stale_since = 0.0
         self._pending_replan = False
         self._wait_map_since = 0.0
@@ -807,6 +810,7 @@ class Navigator:
                     or abs(wrap_angle(th - lth)) > 0.05):
                 self.last_pose_change_ts = now
         self.last_pose = pose
+        self._maybe_reset_replans(x, y)
         if now - self.last_pose_change_ts > 10.0 and now >= self.cmd_until:
             self.stop("Robot is not moving (stalled) - stopped for safety.", "danger")
             return
@@ -832,39 +836,200 @@ class Navigator:
             self.stop("Unknown task mode - stopped.", "danger")
 
     # ---- planning helpers ---- #
+    def _obstacle_radius(self) -> float:
+        """Clearance radius (metres) used for detected/live obstacle discs.
+
+        Includes the robot radius so a planned path around the disc keeps the
+        body clear, and leaves enough room for the LiDAR detour.
+        """
+        return max(0.30, float(self.robot_radius) + 0.20)
+
+    def _live_scan_points(self, map_, pose=None,
+                          max_range: float = 3.5) -> list[tuple[float, float]]:
+        if self.get_scan is None:
+            return []
+        try:
+            scan = self.get_scan()
+        except Exception:
+            return []
+        if scan is None:
+            return []
+        if isinstance(scan, tuple) and len(scan) == 2:
+            pts, ts = scan
+        else:
+            pts, ts = scan, time.time()
+        if pts is None or len(pts) == 0:
+            return []
+        try:
+            if ts is not None and (time.time() - float(ts)) > 3.0:
+                return []
+            near = (pose[0], pose[1]) if pose is not None else None
+            return map_.unmapped_scan_points(pts, near_xy=near,
+                                             max_range=max_range)
+        except Exception:
+            return []
+
+    def _extra_mask(self, map_, pose=None, radius=None, *,
+                    include_live: bool = True,
+                    include_temp: bool = True) -> Optional[np.ndarray]:
+        pts: list[tuple[float, float]] = []
+        if include_temp and self.temp_obs:
+            pts.extend(self.temp_obs)
+        if include_live:
+            pts.extend(self._live_scan_points(map_, pose))
+        if not pts:
+            return None
+        r = self._obstacle_radius() if radius is None else max(0.05, float(radius))
+        try:
+            return map_.extra_obstacle_mask(pts, r)
+        except Exception:
+            return None
+
+    def _plan_with_obstacles(self, map_, start_xy, goal_xy, pose=None
+                             ) -> Optional[list[tuple[float, float]]]:
+        """A* plan that includes temporary and freshly scanned obstacles.
+
+        Tries the full clearance first, then smaller obstacle-disc radii and
+        (if live scan noise is over-blocking) a temp-only plan. Known temporary
+        obstacles detected by the front LiDAR are never ignored completely.
+        """
+        live_pts = self._live_scan_points(map_, pose)
+        has_temp = bool(self.temp_obs)
+        has_live = bool(live_pts)
+        if not has_temp and not has_live:
+            return map_.plan(start_xy, goal_xy, self.robot_radius)
+        r_full = self._obstacle_radius()
+        r_small = max(float(self.robot_radius) + 0.06,
+                      min(0.18, r_full * 0.6))
+        radii = [r_full]
+        if r_small < r_full - 1e-6:
+            radii.append(r_small)
+        attempts: list[tuple[float, bool, bool]] = []
+        if has_temp and has_live:
+            for r in radii:
+                attempts.append((r, True, True))
+                attempts.append((r, False, True))
+            for r in radii:
+                attempts.append((r, True, False))
+        elif has_temp:
+            for r in radii:
+                attempts.append((r, False, True))
+        else:  # has_live only
+            for r in radii:
+                attempts.append((r, True, False))
+        for r, inc_live, inc_temp in attempts:
+            mask = self._extra_mask(
+                map_, pose, radius=r,
+                include_live=inc_live, include_temp=inc_temp,
+            )
+            path = map_.plan(start_xy, goal_xy, self.robot_radius, mask)
+            if path is not None:
+                return path
+        if not has_temp:
+            # Only live scan points were present (e.g. preview planning):
+            # fall back to the static map if the scan cloud is too dense.
+            return map_.plan(start_xy, goal_xy, self.robot_radius)
+        return None
+
     def _plan_leg(self, pose) -> Optional[list[tuple[float, float]]]:
         map_ = self.get_map()
         if (map_ is None or not getattr(map_, "calibrated", False)
                 or self.goal_idx >= len(self.nodes)):
             return None
-        return map_.plan(
-            (pose[0], pose[1]), self.nodes[self.goal_idx],
-            self.robot_radius, self._extra_mask(map_),
+        return self._plan_with_obstacles(
+            map_, (pose[0], pose[1]), self.nodes[self.goal_idx], pose
         )
 
-    def _extra_mask(self, map_) -> Optional[np.ndarray]:
-        if not self.temp_obs:
-            return None
-        mask = np.zeros((map_.h, map_.w), dtype=bool)
+    def _ray_blocked(self, blocked, map_, x: float, y: float, th: float,
+                     distance: float) -> bool:
         res = float(map_.resolution or 0.05)
-        rpx = max(1, int(math.ceil(0.25 / max(res, 1e-6))))
-        for wx, wy in self.temp_obs:
+        step = max(0.02, res * 0.5)
+        n = max(1, int(math.ceil(distance / step)))
+        ct, st = math.cos(th), math.sin(th)
+        for i in range(1, n + 1):
+            d = distance * i / n
             try:
-                px, py = map_.world_to_pixel(wx, wy)
+                px, py = map_.world_to_pixel(x + ct * d, y + st * d)
             except Exception:
-                continue
+                return True
             c, r = int(round(px)), int(round(py))
-            c0, c1 = max(0, c - rpx), min(map_.w, c + rpx + 1)
-            r0, r1 = max(0, r - rpx), min(map_.h, r + rpx + 1)
-            if c0 >= c1 or r0 >= r1:
-                continue
-            yy, xx = np.ogrid[r0:r1, c0:c1]
-            mask[r0:r1, c0:c1] |= ((xx - c) ** 2 + (yy - r) ** 2) <= rpx * rpx
-        return mask
+            if c < 0 or c >= map_.w or r < 0 or r >= map_.h:
+                return True
+            if blocked[r, c]:
+                return True
+        return False
+
+    def _forward_clear(self, map_, pose, target_dist: float) -> bool:
+        """Check that driving straight ahead for the next step is clear.
+
+        Mapped walls are checked for a short lookahead (prevents corner
+        cutting). Temporary / live obstacle discs are checked out to the
+        LiDAR stop distance so that, after an obstacle replan, the follower
+        turns onto the detour instead of driving straight back into the same
+        obstacle and replanning forever.
+        """
+        x, y, th = pose
+        try:
+            blocked_map = map_.inflate(float(self.robot_radius))
+        except Exception:
+            blocked_map = None
+        if blocked_map is not None:
+            d_map = max(0.10, min(0.25, float(target_dist)))
+            if self._ray_blocked(blocked_map, map_, x, y, th, d_map):
+                return False
+        try:
+            mask = self._extra_mask(map_, pose)
+        except Exception:
+            mask = None
+        if mask is not None:
+            d_extra = max(0.45, float(self.obstacle_distance) + 0.05)
+            if self._ray_blocked(mask, map_, x, y, th, d_extra):
+                return False
+        return True
+
+    def _hard_forward_clear(self, map_, pose, distance: float = 0.20) -> bool:
+        """Check the next small step against physical robot-size obstacle discs."""
+        try:
+            blocked_map = map_.inflate(float(self.robot_radius))
+            if self._ray_blocked(
+                blocked_map, map_, pose[0], pose[1], pose[2], distance
+            ):
+                return False
+            r_hard = max(float(self.robot_radius) + 0.10, 0.15)
+            mask = self._extra_mask(map_, pose, radius=r_hard)
+            if mask is not None and self._ray_blocked(
+                mask, map_, pose[0], pose[1], pose[2], distance
+            ):
+                return False
+        except Exception:
+            return False
+        return True
+
+    def _turn_cmd_deg(self, err_deg: float, force_turn: bool) -> int:
+        deg = clamp(err_deg, -12.0, 12.0)
+        min_step = 1.0 if force_turn else 4.0
+        if abs(deg) < min_step:
+            deg = math.copysign(min_step, deg if deg != 0.0 else 1.0)
+        cmd = -round(deg) if self.invert_turn else round(deg)
+        if cmd == 0:
+            cmd = 1 if deg > 0 else -1
+        return cmd
+
+    def _maybe_reset_replans(self, x: float, y: float) -> None:
+        if self._avoid_start_pose is not None:
+            ax, ay = self._avoid_start_pose
+            if math.hypot(x - ax, y - ay) > 0.20:
+                self._avoid_start_pose = None
+        if self._replan_origin is not None:
+            ox, oy = self._replan_origin
+            if math.hypot(x - ox, y - oy) > 0.6:
+                self.replans = 0
+                self._replan_origin = None
 
     # ---- waypoint follower ---- #
     def _step_nav(self, now: float, pose, lidar_d) -> None:
         x, y, th = pose
+        map_ = self.get_map()
         nodes = self.nodes
         if self.goal_idx >= len(nodes):
             self._finish("Arrived. Navigation complete.", "ok")
@@ -875,6 +1040,7 @@ class Navigator:
             self.send_stop()
             self.goal_idx += 1
             self.replans = 0
+            self._replan_origin = None
             self.cmd_until = 0.0
             self.wait_until = 0.0
             if self.goal_idx >= len(nodes):
@@ -928,13 +1094,13 @@ class Navigator:
             math.atan2(target[1] - y, target[0] - x) - th
         )
         err_deg = math.degrees(heading_err)
-        if abs(err_deg) > self.heading_tolerance_deg:
-            deg = clamp(err_deg, -12.0, 12.0)
-            if abs(deg) < 4.0:
-                deg = math.copysign(4.0, deg)
-            cmd_ang = -round(deg) if self.invert_turn else round(deg)
-            if cmd_ang == 0:
-                cmd_ang = 1 if deg > 0 else -1
+        target_dist = math.hypot(target[0] - x, target[1] - y)
+        force_turn = False
+        if abs(err_deg) <= self.heading_tolerance_deg and abs(err_deg) > 1.0:
+            if map_ is not None:
+                force_turn = not self._forward_clear(map_, pose, target_dist)
+        if abs(err_deg) > self.heading_tolerance_deg or force_turn:
+            cmd_ang = self._turn_cmd_deg(err_deg, force_turn)
             self.send_move(f"move[0,{cmd_ang}]")
             self.cmd_sent = now
             self.cmd_until = now + abs(cmd_ang) / 40.0 + 0.20
@@ -947,8 +1113,18 @@ class Navigator:
             return
 
         if self.lidar_enabled and lidar_d is not None and lidar_d < self.obstacle_distance:
-            self._handle_obstacle(now, pose, node, lidar_d, "nav")
-            return
+            suppress = False
+            if self._avoid_start_pose is not None and map_ is not None:
+                ax, ay = self._avoid_start_pose
+                if (math.hypot(x - ax, y - ay) < 0.20
+                        and self._hard_forward_clear(map_, pose, 0.20)):
+                    # Just replanned around this obstacle: let the detour
+                    # turn/step get moving even if the front sensor still sees
+                    # the same obstacle while we are pointing away from it.
+                    suppress = True
+            if not suppress:
+                self._handle_obstacle(now, pose, node, lidar_d, "nav")
+                return
 
         target_dist = math.hypot(target[0] - x, target[1] - y)
         step_mm = int(max(40, min(120, round(target_dist * 1000 / 20.0) * 20)))
@@ -997,6 +1173,7 @@ class Navigator:
             self.cmd_until = 0.0
             self.wait_until = now + 0.15
             self.replans = 0
+            self._replan_origin = None
             self.temp_obs = []
             self._pending_replan = False
             cov = map_.coverage()
@@ -1019,8 +1196,8 @@ class Navigator:
             self.path = []
             self.set_path([])
         if not self.path:
-            leg = map_.plan(
-                (x, y), self.goal, self.robot_radius, self._extra_mask(map_)
+            leg = self._plan_with_obstacles(
+                map_, (x, y), self.goal, pose
             )
             if leg is None:
                 self.explore_tried.append(self.goal)
@@ -1045,13 +1222,12 @@ class Navigator:
             math.atan2(target[1] - y, target[0] - x) - th
         )
         err_deg = math.degrees(heading_err)
-        if abs(err_deg) > self.heading_tolerance_deg:
-            deg = clamp(err_deg, -12.0, 12.0)
-            if abs(deg) < 4.0:
-                deg = math.copysign(4.0, deg)
-            cmd_ang = -round(deg) if self.invert_turn else round(deg)
-            if cmd_ang == 0:
-                cmd_ang = 1 if deg > 0 else -1
+        target_dist = math.hypot(target[0] - x, target[1] - y)
+        force_turn = False
+        if abs(err_deg) <= self.heading_tolerance_deg and abs(err_deg) > 1.0:
+            force_turn = not self._forward_clear(map_, pose, target_dist)
+        if abs(err_deg) > self.heading_tolerance_deg or force_turn:
+            cmd_ang = self._turn_cmd_deg(err_deg, force_turn)
             self.send_move(f"move[0,{cmd_ang}]")
             self.cmd_sent = now
             self.cmd_until = now + abs(cmd_ang) / 40.0 + 0.20
@@ -1064,8 +1240,15 @@ class Navigator:
             return
 
         if self.lidar_enabled and lidar_d is not None and lidar_d < self.obstacle_distance:
-            self._handle_obstacle(now, pose, self.goal, lidar_d, "explore")
-            return
+            suppress = False
+            if self._avoid_start_pose is not None:
+                ax, ay = self._avoid_start_pose
+                if (math.hypot(x - ax, y - ay) < 0.20
+                        and self._hard_forward_clear(map_, pose, 0.20)):
+                    suppress = True
+            if not suppress:
+                self._handle_obstacle(now, pose, self.goal, lidar_d, "explore")
+                return
 
         target_dist = math.hypot(target[0] - x, target[1] - y)
         step_mm = int(max(40, min(120, round(target_dist * 1000 / 20.0) * 20)))
@@ -1114,6 +1297,7 @@ class Navigator:
         self.wait_until = now + 0.25
         self.cmd_until = 0.0
         self.replans = 0
+        self._replan_origin = None
         self.temp_obs = []
         self._pending_replan = False
         self._status(
@@ -1132,9 +1316,11 @@ class Navigator:
         dd = clamp(float(d), 0.15, 2.0)
         ox = x + math.cos(th) * dd
         oy = y + math.sin(th) * dd
-        if not any(math.hypot(ox - px, oy - py) < 0.25
+        if not any(math.hypot(ox - px, oy - py) < 0.15
                    for px, py in self.temp_obs):
             self.temp_obs.append((ox, oy))
+        if self._replan_origin is None:
+            self._replan_origin = (x, y)
         self.replans += 1
 
         def skip_or_stop(reason: str) -> None:
@@ -1146,6 +1332,7 @@ class Navigator:
             self.path = []
             self.set_path([])
             self.replans = 0
+            self._replan_origin = None
             self.temp_obs = []
             self.explore_fail += 1
             self._status(reason, "warn")
@@ -1163,8 +1350,8 @@ class Navigator:
         map_ = self.get_map()
         path = None
         if map_ is not None and getattr(map_, "calibrated", False):
-            path = map_.plan(
-                (x, y), goal_world, self.robot_radius, self._extra_mask(map_)
+            path = self._plan_with_obstacles(
+                map_, (x, y), goal_world, pose
             )
         if path is None:
             skip_or_stop(
@@ -1176,6 +1363,7 @@ class Navigator:
         self.set_path(path)
         self.cmd_until = 0.0
         self.wait_until = now + 0.35
+        self._avoid_start_pose = (x, y)
         self.last_pose_change_ts = now
         self._status(
             f"OBSTACLE AHEAD at {dd:.2f} m - stopped and replanned A* around it "
@@ -1293,6 +1481,7 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
             set_status=self._set_task_status,
             set_path=self._on_nav_path,
             on_state_change=self._on_task_state_change,
+            get_scan=self._get_scan_state,
         )
         self.nav.robot_radius = self.robot_radius
         self.nav.obstacle_distance = self.obstacle_distance
@@ -2473,6 +2662,11 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
 
     def _get_lidar_state(self) -> tuple[Optional[float], float]:
         return self.lidar_distance, self.lidar_last_time
+
+    def _get_scan_state(self) -> tuple[Optional[np.ndarray], float]:
+        if self._http_laser is None:
+            return None, 0.0
+        return self._http_laser
 
     def _track_pose(self, x: float, y: float, th: float, ts: float) -> None:
         if self._last_jump_pose is not None:
@@ -4615,6 +4809,46 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
         ]
         self._dirty = True
 
+    def _unmapped_scan_points(self, map_, pose=None,
+                              max_range: float = 3.5
+                              ) -> list[tuple[float, float]]:
+        """Fresh LiDAR points that are obstacles inside mapped free space."""
+        if self._http_laser is None:
+            return []
+        pts, ts = self._http_laser
+        if pts is None or len(pts) == 0:
+            return []
+        if time.time() - float(ts) > 3.0:
+            return []
+        try:
+            near = (pose[0], pose[1]) if pose is not None else None
+            return map_.unmapped_scan_points(
+                pts, near_xy=near, max_range=max_range
+            )
+        except Exception:
+            return []
+
+    def _plan_leg_with_live_obstacles(self, map_, pose, start_xy, goal_xy
+                                      ) -> Optional[list[tuple[float, float]]]:
+        """A* leg that bends around both mapped walls and live LiDAR points."""
+        scan_pts = self._unmapped_scan_points(map_, pose)
+        r_full = max(0.30, float(self.robot_radius) + 0.20)
+        r_small = max(float(self.robot_radius) + 0.06,
+                      min(0.18, r_full * 0.6))
+        radii = [r_full]
+        if r_small < r_full - 1e-6:
+            radii.append(r_small)
+        if scan_pts:
+            for radius in radii:
+                try:
+                    mask = map_.extra_obstacle_mask(scan_pts, radius)
+                    leg = map_.plan(start_xy, goal_xy, self.robot_radius, mask)
+                except Exception:
+                    leg = None
+                if leg is not None:
+                    return leg
+        return map_.plan(start_xy, goal_xy, self.robot_radius)
+
     def plan_route_preview(self) -> None:
         if self._active:
             self._set_task_status(
@@ -4640,7 +4874,9 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
         try:
             for i, wp in enumerate(self.waypoints):
                 goal = (float(wp["x"]), float(wp["y"]))
-                leg = self.map.plan(cur, goal, radius)
+                leg = self._plan_leg_with_live_obstacles(
+                    self.map, pose, cur, goal
+                )
                 if leg is None:
                     self._on_nav_path(path)
                     self._set_task_status(
@@ -4694,7 +4930,9 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
         cur = (float(pose[0]), float(pose[1]))
         for i, wp in enumerate(self.waypoints):
             goal = (float(wp["x"]), float(wp["y"]))
-            leg = self.map.plan(cur, goal, radius)
+            leg = self._plan_leg_with_live_obstacles(
+                self.map, pose, cur, goal
+            )
             if leg is None:
                 self._set_task_status(
                     f"No A* path to waypoint {i + 1} ({wp.get('name', '')}) with "

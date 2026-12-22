@@ -318,12 +318,18 @@ motion and mapping-mode commands are serial-only**.
 - **Navigate** tab: click-to-add world-coordinate waypoints (snapped to free map
   cells), rename/undo/remove/clear, persistent per-map routes
   (`maps/<mapstem>.routes.json` with `{"active": [...], "routes": {...}}`), robot
-  radius + lookahead + heading tolerance (`Heading tol (°)`, default 30°),
+  radius + lookahead + heading tolerance (`Heading tol (°)`, default 35°),
   **Plan preview** (A* path shown in magenta), **Start navigation**, **Stop
-  task**. Because the robot cannot drive diagonally (turns and forward steps are
-  separate commands), it only turns when the path heading error exceeds the
-  tolerance and otherwise drives forward; pure-pursuit lookahead and A*
-  replanning keep it in the corridor without stopping to align precisely.
+  task**. Preview and navigation plan around both mapped walls and fresh
+  LiDAR-observed obstacles inside mapped free space, so the route bends around
+  obstacles instead of always going straight. Because the robot cannot drive
+  diagonally (turns and forward steps are separate commands), it only turns
+  when the path heading error exceeds the tolerance and otherwise drives
+  forward. If the straight-ahead path is blocked by an obstacle disc (for
+  example right after an obstacle stop/replan), the follower turns onto the
+  detour even inside the heading tolerance. A front-lidar obstacle stop adds a
+  temporary obstacle, stops, and replans A* around it; replans reset after
+  progress along the leg.
 - **Explore** tab: autonomous frontier exploration of the robot's onboard map.
   Requires the robot to be in **mapping mode**; parameters: min frontier cluster
   cells, live map refresh period, time limit, max goals, auto SAVE MAP on finish.

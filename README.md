@@ -316,8 +316,12 @@ motion and mapping-mode commands are serial-only**.
 - **Navigate** tab: click-to-add world-coordinate waypoints (snapped to free map
   cells), rename/undo/remove/clear, persistent per-map routes
   (`maps/<mapstem>.routes.json` with `{"active": [...], "routes": {...}}`), robot
-  radius + lookahead, **Plan preview** (A* path shown in magenta), **Start
-  navigation**, **Stop task**.
+  radius + lookahead + heading tolerance (`Heading tol (°)`, default 30°),
+  **Plan preview** (A* path shown in magenta), **Start navigation**, **Stop
+  task**. Because the robot cannot drive diagonally (turns and forward steps are
+  separate commands), it only turns when the path heading error exceeds the
+  tolerance and otherwise drives forward; pure-pursuit lookahead and A*
+  replanning keep it in the corridor without stopping to align precisely.
 - **Explore** tab: autonomous frontier exploration of the robot's onboard map.
   Requires the robot to be in **mapping mode**; parameters: min frontier cluster
   cells, live map refresh period, time limit, max goals, auto SAVE MAP on finish.

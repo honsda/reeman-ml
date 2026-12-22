@@ -102,6 +102,11 @@ DEFAULT_SPEED = 35
 DEFAULT_OBSTACLE_DISTANCE = 0.8
 DEFAULT_ROBOT_RADIUS = 0.25
 DEFAULT_LOOKAHEAD = 0.35
+# The robot cannot drive diagonally: turns and forward steps are separate
+# commands. It therefore does not need to be perfectly aligned before taking a
+# forward step - a moderate cone is enough, and the pure-pursuit lookahead plus
+# A* replanning keeps it on the corridor.
+DEFAULT_HEADING_TOLERANCE_DEG = 30.0
 DEFAULT_MIN_FRONTIER_CELLS = 6
 DEFAULT_MAP_REFRESH_S = 2.0
 DEFAULT_EXPLORE_MINUTES = 5.0
@@ -595,6 +600,7 @@ class Navigator:
 
         self.robot_radius = DEFAULT_ROBOT_RADIUS
         self.lookahead = DEFAULT_LOOKAHEAD
+        self.heading_tolerance_deg = DEFAULT_HEADING_TOLERANCE_DEG
         self.lidar_enabled = True
         self.obstacle_distance = DEFAULT_OBSTACLE_DISTANCE
         self.invert_turn = False
@@ -922,7 +928,7 @@ class Navigator:
             math.atan2(target[1] - y, target[0] - x) - th
         )
         err_deg = math.degrees(heading_err)
-        if abs(err_deg) > 10.0:
+        if abs(err_deg) > self.heading_tolerance_deg:
             deg = clamp(err_deg, -12.0, 12.0)
             if abs(deg) < 4.0:
                 deg = math.copysign(4.0, deg)
@@ -1039,7 +1045,7 @@ class Navigator:
             math.atan2(target[1] - y, target[0] - x) - th
         )
         err_deg = math.degrees(heading_err)
-        if abs(err_deg) > 10.0:
+        if abs(err_deg) > self.heading_tolerance_deg:
             deg = clamp(err_deg, -12.0, 12.0)
             if abs(deg) < 4.0:
                 deg = math.copysign(4.0, deg)
@@ -1877,8 +1883,19 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
         self.spin_lookahead.setRange(0.15, 1.0)
         self.spin_lookahead.setSingleStep(0.05)
         self.spin_lookahead.setValue(DEFAULT_LOOKAHEAD)
+        self.spin_heading_tol = QtWidgets.QDoubleSpinBox()
+        self.spin_heading_tol.setDecimals(0)
+        self.spin_heading_tol.setRange(5.0, 60.0)
+        self.spin_heading_tol.setSingleStep(5.0)
+        self.spin_heading_tol.setValue(DEFAULT_HEADING_TOLERANCE_DEG)
+        self.spin_heading_tol.setToolTip(
+            "How far off the path heading may be before the robot turns. "
+            "The robot cannot drive diagonally, so a larger value means fewer "
+            "stop-and-turn corrections."
+        )
         self._form_row(form, "Robot radius (m)", self.spin_radius)
         self._form_row(form, "Lookahead (m)", self.spin_lookahead)
+        self._form_row(form, "Heading tol (°)", self.spin_heading_tol)
         gl.addLayout(form)
         row = QtWidgets.QHBoxLayout()
         self.btn_plan_route = self._make_button("Plan preview", self.plan_route_preview)
@@ -4504,6 +4521,10 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
         self.nav.robot_radius = self.robot_radius
         if hasattr(self, "spin_lookahead"):
             self.nav.lookahead = float(clamp(self.spin_lookahead.value(), 0.15, 1.0))
+        if hasattr(self, "spin_heading_tol"):
+            self.nav.heading_tolerance_deg = float(
+                clamp(self.spin_heading_tol.value(), 5.0, 60.0)
+            )
         self.nav.invert_turn = self.invert_turn
         self.nav.lidar_enabled = self.lidar_enabled
         self.nav.obstacle_distance = self.obstacle_distance
@@ -4691,7 +4712,7 @@ class SlamStudioWindow(QtWidgets.QMainWindow):
             + (" ..." if len(self.waypoints) > 8 else "")
             + f"\nPlanned path: {total:.2f} m (A*, radius {radius:.2f} m)\n"
             f"Mode: navigation · LiDAR stop < {self.obstacle_distance:.2f} m · "
-            f"speed {self.speed}%\n\n"
+            f"speed {self.speed}% · heading tol ±{self.nav.heading_tolerance_deg:.0f}°\n\n"
             "Make sure the area is clear, the robot is on the current map, and you "
             "can reach the STOP button. Continue?",
         ):
